@@ -258,7 +258,10 @@ class NAFNetBaseline(nn.Module):
                 nn.Sequential(*[NAFBlock(chan) for _ in range(num)]),
             )
 
-    def forward(self, inp, prompt=None, hook=False, return_degradation_features=False):
+    def forward(self, inp, prompt=None, hook=False, return_degradation_features=False,
+                return_decoder_features=False):
+        """return_decoder_features=True: run the full network on ``inp`` and return the decoder-level
+        outputs fine -> coarse (the features DCPT's classifier hooks, reversed), skipping ``ending``."""
         # B, C, H, W = inp.shape
         x = self.intro(inp)
 
@@ -279,11 +282,16 @@ class NAFNetBaseline(nn.Module):
             p = self.prompt_proj(prompt).unsqueeze(-1).unsqueeze(-1)
             x = x + p
 
+        decoder_features = []
         for i, (up, enc_skip) in enumerate(zip(self.ups, encs[::-1])):
             x = up(x)
             x = x + enc_skip
             decoder = getattr(self, f"decoder{i}")
             x = decoder(x)
+            decoder_features.append(x)
+
+        if return_decoder_features:
+            return decoder_features[::-1]
 
         if not hook:
 

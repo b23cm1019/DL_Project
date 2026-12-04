@@ -76,8 +76,21 @@ class FeatureTapRestormer(Restormer):
             raise NotImplementedError("Severity-aware Restormer currently supports scale=1 restoration only")
         return self.output(out_dec_level1) + image
 
-    def forward(self, image, return_degradation_features=False):
+    def decoder_features(self, image):
+        """DCPT's Restormer tap (``hook_names: decoder_level``): the outputs of decoder levels 1, 2, 3
+        (level 1 BEFORE refinement), fine -> coarse: dim*2 @H, dim*2 @H/2, dim*4 @H/4 (padded size)."""
+        (out_enc_level1, out_enc_level2, out_enc_level3), latent = self._encode(image)
+        out_dec_level3 = self.decoder_level3(
+            self.reduce_chan_level3(torch.cat([self.up4_3(latent), out_enc_level3], 1)))
+        out_dec_level2 = self.decoder_level2(
+            self.reduce_chan_level2(torch.cat([self.up3_2(out_dec_level3), out_enc_level2], 1)))
+        out_dec_level1 = self.decoder_level1(torch.cat([self.up2_1(out_dec_level2), out_enc_level1], 1))
+        return [out_dec_level1, out_dec_level2, out_dec_level3]
+
+    def forward(self, image, return_degradation_features=False, return_decoder_features=False):
         image, height, width = self._pad_input(image)
+        if return_decoder_features:
+            return self.decoder_features(image)
         encoder_features, latent = self._encode(image)
         if return_degradation_features:
             return list(encoder_features), latent

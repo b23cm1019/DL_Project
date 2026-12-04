@@ -42,6 +42,21 @@ class _SeverityDCPTBase(BaseModel):
         self.severity_bins = data["severity_bins"].to(self.device, non_blocking=True)
         self.type_labels = data["type_labels"].to(self.device, non_blocking=True)
         self.has_severity = data["has_severity"].to(self.device, non_blocking=True).bool()
+        # Sev10D: 1 where a type label is known, 0 where it is unknown (masked). Absent => all known
+        # (identical to the original 4-type behaviour).
+        mask = data.get("label_mask")
+        self.label_mask = (torch.ones_like(self.type_labels) if mask is None
+                           else mask.to(self.device, non_blocking=True).float())
+
+    def _ordinal_bins(self):
+        """Severity bins with presence-only types (e.g. mosaic) zeroed, so the ordinal loss skips them.
+        Configured by train.presence_only_types (type indices); default none."""
+        presence_only = self.opt.get("train", {}).get("presence_only_types") or []
+        if not presence_only:
+            return self.severity_bins
+        bins = self.severity_bins.clone()
+        bins[:, presence_only] = 0
+        return bins
 
     def _severity_logits(self, image):
         encoder_features, middle_feature = self.net_g(image, return_degradation_features=True)
@@ -58,8 +73,9 @@ class _SeverityDCPTBase(BaseModel):
         for type_index in range(probabilities.shape[1]):
             prediction = probabilities[:, type_index]
             target = self.type_labels[:, type_index]
-            positive = target >= 0.5
-            negative = ~positive
+            known = self.label_mask[:, type_index] > 0.5      # unknown labels contribute nothing
+            positive = (target >= 0.5) & known
+            negative = (target < 0.5) & known
             parts = []
             if positive.any():
                 parts.append(F.binary_cross_entropy(prediction[positive], target[positive]))
@@ -106,7 +122,7 @@ class _SeverityDCPTBase(BaseModel):
                 logits = self._severity_logits(self.lq)
                 # Absence-bin accuracy is a type metric, not a severity metric.
                 severity_prediction = logits[..., 1:].argmax(dim=-1) + 1
-                active_severity = self.has_severity[:, None] & (self.severity_bins > 0)
+                active_severity = self.has_severity[:, None] & (self._ordinal_bins() > 0)
                 if active_severity.any():
                     severity_correct += (
                         severity_prediction[active_severity]
@@ -119,10 +135,11 @@ class _SeverityDCPTBase(BaseModel):
                     ).abs().sum().item()
                 types = self._type_probabilities(logits) >= 0.5
                 target = self.type_labels >= 0.5
-                type_tp += (types & target).sum().item()
-                type_fp += (types & ~target).sum().item()
-                type_fn += (~types & target).sum().item()
-                exact += (types == target).all(dim=1).sum().item()
+                known = self.label_mask > 0.5                       # score known labels only
+                type_tp += (types & target & known).sum().item()
+                type_fp += (types & ~target & known).sum().item()
+                type_fn += (~types & target & known).sum().item()
+                exact += ((types == target) | ~known).all(dim=1).sum().item()
                 type_total += target.shape[0]
         precision = type_tp / max(type_tp + type_fp, 1)
         recall = type_tp / max(type_tp + type_fn, 1)
@@ -189,7 +206,7 @@ class SeverityAwareDCPTPretrainModel(_SeverityDCPTBase):
             logits = self._severity_logits(self.lq)
             train = self.opt["train"]
             severity_loss = self._per_type_ordinal_severity_loss(
-                logits, self.severity_bins, self.has_severity
+                logits, self._ordinal_bins(), self.has_severity
             )
             type_loss = self._per_type_balanced_type_loss(logits)
             total = (
@@ -264,7 +281,7 @@ class SeverityExtractorAdaptationModel(_SeverityDCPTBase):
             identity_loss = self.cri_pix(self.net_g(self.gt), self.gt)
             logits = self._severity_logits(self.lq)
             replay_loss = self._per_type_ordinal_severity_loss(
-                logits, self.severity_bins, self.has_severity
+                logits, self._ordinal_bins(), self.has_severity
             )
             type_loss = self._per_type_balanced_type_loss(logits)
             total = (

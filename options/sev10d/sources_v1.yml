@@ -1,0 +1,190 @@
+# Sev10D raw-source download spec (data, not code). Consumed by scripts/sev10d/fetch_sources.py.
+# Every entry is extracted under ${STANDARD_ROOT}/<dest>; member paths have `strip` removed.
+# `expect` is the number of extracted files; the fetcher fails the entry if it does not match.
+# Mirrors were verified on 2026-12-01 by listing each archive's central directory remotely.
+standard_root: /scratch/p26cs0003/krish/datasets/standard
+
+groups:
+  # ---- Group A: laoduanaaa/Image_Restoration_Datasets (Restormer/NAFNet standard layouts) ----
+  A:
+    - name: bsd400
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Denoising/Gaussian/BSD400.zip]
+      include: ["BSD400/*"]
+      strip: BSD400/
+      dest: DFWB/BSD400
+      expect: 400
+    - name: div2k
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Denoising/Gaussian/DIV2K.zip]
+      include: ["DIV2K/*"]
+      strip: DIV2K/
+      dest: DFWB/DIV2K          # 0001-0800 train, 0801-0900 = DIV2K-valid (test only)
+      expect: 900
+    - name: flickr2k
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Denoising/Gaussian/Flickr2K.zip]
+      include: ["Flickr2K/*"]
+      strip: Flickr2K/
+      dest: DFWB/Flickr2K
+      expect: 2650
+    - name: wed
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Denoising/Gaussian/WaterlooED.zip]
+      include: ["WaterlooED/*"]
+      strip: WaterlooED/
+      dest: DFWB/WED
+      expect: 4744
+    - name: denoise_test
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Denoising/Gaussian/test.zip]
+      include: ["test/CBSD68/*", "test/Kodak/*", "test/McMaster/*", "test/Urban100/*"]
+      strip: test/
+      dest: test/denoise
+      expect: 210
+    - name: rain13k_train
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Deraining/train.zip]
+      include: ["train/Rain13K/*"]
+      strip: train/Rain13K/
+      dest: Rain13K/train
+      expect: 27422
+    - name: rain_test
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Deraining/test.zip]
+      include: ["test/Rain100L/*", "test/Rain100H/*", "test/Test100/*", "test/Test1200/*", "test/Test2800/*"]
+      strip: test/
+      dest: test/rain
+      expect: 8596
+    - name: raintrainl
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Deraining/RainTrainL.zip]
+      include: ["RainTrainL/input/*", "RainTrainL/target/*"]
+      strip: RainTrainL/
+      dest: RainTrainL
+      expect: 400
+    - name: gopro_train
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Deblurring/Motion_Deblurring/train.zip]
+      include: ["train/*"]
+      strip: train/
+      dest: GoPro/train
+      expect: 4206
+    - name: gopro_test
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Deblurring/Motion_Deblurring/test1.zip]
+      include: ["test/GoPro/*"]
+      strip: test/GoPro/
+      dest: test/GoPro
+      expect: 2222
+    - name: dpdd_train
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Deblurring/Defocus_Deblurring/train.zip]
+      include: ["train/inputC/*", "train/target/*"]
+      strip: train/
+      dest: DPDD/train
+      expect: 700
+    - name: dpdd_test
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [Deblurring/Defocus_Deblurring/test.zip]
+      include: ["test/inputC/*", "test/target/*"]
+      strip: test/
+      dest: test/DPDD
+      expect: 152
+    - name: ots_clear
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      files: [OTS_ALPHA/clear/clear_images.zip]
+      include: ["clear_images/*"]
+      keep_basenames: options/sev10d/lists/ots_clear_2061_basenames.txt
+      strip: clear_images/
+      dest: OTS/clear
+      expect: 2061
+    - name: ots_hazy
+      kind: hf_zip
+      repo: laoduanaaa/Image_Restoration_Datasets
+      # one zip split into 11 byte-parts; read as a single virtual file, extract only the subset
+      files: [OTS_ALPHA/haze/OTS.zip.001, OTS_ALPHA/haze/OTS.zip.002, OTS_ALPHA/haze/OTS.zip.003,
+              OTS_ALPHA/haze/OTS.zip.004, OTS_ALPHA/haze/OTS.zip.005, OTS_ALPHA/haze/OTS.zip.006,
+              OTS_ALPHA/haze/OTS.zip.007, OTS_ALPHA/haze/OTS.zip.008, OTS_ALPHA/haze/OTS.zip.009,
+              OTS_ALPHA/haze/OTS.zip.010, OTS_ALPHA/haze/OTS.zip.011]
+      include: ["OTS/*"]
+      keep_basenames: options/sev10d/lists/ots_hazy_72135_basenames.txt   # AirNet/PromptIR/DCPT subset
+      strip: OTS/
+      dest: OTS/hazy
+      expect: 72135
+
+  # ---- Group B: Snow100K (HF mirrors) + small HF sets ----
+  # The official Drive stream stalled at ~20 KB/s on 2026-12-01, so the training set comes from the
+  # SCDC bundle (official Snow100K training gt + synthetic, unchanged files). Snow masks are recovered
+  # from each (synthetic, gt) pair with Snow100K's compositing model x = y(1 - z) + z (see prepare_assets).
+  B:
+    - name: snow100k_train_gt
+      kind: hf_tar
+      repo: Anbinh93/image_restoration
+      files: [Snow100K_gt.tar]
+      include: ["data/Snow100K/train/all/gt/*"]
+      strip: data/Snow100K/train/all/
+      dest: Snow100K/train
+      expect: null
+    - name: snow100k_train_synthetic
+      kind: hf_tar
+      repo: Anbinh93/image_restoration
+      files: [Snow100K_synthetic.tar]
+      include: ["data/Snow100K/train/all/synthetic/*"]
+      strip: data/Snow100K/train/all/
+      dest: Snow100K/train_syn
+      expect: null
+    - name: snow100k_test2000
+      kind: hf_zip
+      repo: fancongyi/snow100k
+      files: [Snow100K_ConvIR.zip]
+      include: ["Snow100K/test2000/*"]
+      strip: Snow100K/test2000/
+      dest: test/Snow100K_test2000
+      expect: 4000
+    - name: lolv1
+      kind: hf_zip
+      repo: geekyrakshit/LoL-Dataset
+      files: [lol_dataset.zip]
+      include: ["lol_dataset/our485/*", "lol_dataset/eval15/high/*", "lol_dataset/eval15/low/*"]
+      exclude: ["*.DS_Store"]
+      strip: lol_dataset/
+      dest: LOLv1
+      expect: 1000
+    - name: sots
+      kind: hf_zip
+      repo: desonglll/reside-SOTS
+      files: [SOTS.zip]
+      include: ["SOTS/outdoor/*"]
+      strip: SOTS/outdoor/
+      dest: test/SOTS_outdoor
+      expect: 992
+    - name: csd_test
+      kind: hf_snapshot
+      repo: dronefreak/CSD
+      allow_patterns: ["Test/*"]
+      dest: test/CSD
+      expect: null
+
+  # ---- Group C (optional, slow): official Snow100K-L test from Google Drive, for evaluation ----
+  C:
+    - name: snow100k_test_L
+      kind: gdrive_targz
+      file_id: 15z-A3i3Z2ybdKuyxwYRA8YKxIA8_kTDm     # Snow100K-testset.tar.gz (7.8 GB, official)
+      include: ["*Snow100K-L*"]
+      strip: ""
+      dest: test/Snow100K_raw
+      expect: null

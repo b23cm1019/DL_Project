@@ -40,6 +40,24 @@ class SeverityFullFinetuneModel(BaseModel):
         frozen = tuple(opt.get("train", {}).get("frozen_prefixes", []) or []) if self.is_train else ()
         for name, parameter in network.named_parameters():
             parameter.requires_grad = not (frozen and name.startswith(frozen))
+        # Opt-in training speed switches (all default off; checkpoints stay identical in format):
+        #   train.fused_layernorm: true  -> Restormer LayerNorm as one F.layer_norm kernel (same math)
+        #   train.compile: true          -> in-place torch.compile of the training copy (state_dict keys unchanged)
+        #   train.amp: bf16              -> bf16 autocast for forward; losses, optimizer and EMA stay fp32
+        train_opt = opt.get("train", {}) if self.is_train else {}
+        logger = get_root_logger()
+        if train_opt.get("fused_layernorm", False):
+            from basicsr.archs.restormer_arch import enable_fused_layernorm
+            logger.info(f"Fused LayerNorm enabled on {enable_fused_layernorm(network)} modules.")
+        amp = train_opt.get("amp")
+        if amp not in (None, False, "bf16"):
+            raise ValueError(f"train.amp must be null or 'bf16', got {amp!r}")
+        self.amp_bf16 = amp == "bf16"
+        if self.amp_bf16:
+            logger.info("bf16 autocast enabled for the training forward pass.")
+        if train_opt.get("compile", False):
+            network.compile()
+            logger.info("torch.compile enabled (in place) for the training network.")
         self.net_g = self.model_to_device(network)
         path = opt["path"]
         if path.get("pretrain_network_g"):
@@ -117,9 +135,13 @@ class SeverityFullFinetuneModel(BaseModel):
                 if self.condition_dropout_warmup > 0:  # linear ramp from 0
                     rate *= min(1.0, current_iter / self.condition_dropout_warmup)
                 keep = (torch.rand(self.lq.shape[0], device=self.device) >= rate).float()
-            self.output, condition = self.net_g(
-                self.lq, self.logits, condition_keep=keep, return_condition=True
-            )
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16):
+                self.output, condition = self.net_g(
+                    self.lq, self.logits, condition_keep=keep, return_condition=True
+                )
+            if self.amp_bf16:
+                self.output = self.output.float()
+                condition = {k: (v.float() if torch.is_tensor(v) else v) for k, v in condition.items()}
 
             l_pix = F.l1_loss(self.output, self.gt)
             loss_dict = OrderedDict(l_pix=l_pix)
@@ -148,6 +170,17 @@ class SeverityFullFinetuneModel(BaseModel):
             if self.ema_decay > 0:
                 self.model_ema(decay=self.ema_decay)
         self.accumulate_loss_dict(loss_dict, accumulation_index, accumulation_steps)
+
+    def model_ema(self, decay=0.999):
+        # Same update as BaseModel.model_ema (mul_ then add_), as two batched kernels
+        # instead of one pair of kernel launches per parameter.
+        if not hasattr(self, "_ema_pairs"):
+            source = dict(self.get_bare_model(self.net_g).named_parameters())
+            ema = list(self.net_g_ema.named_parameters())
+            self._ema_pairs = ([p.data for _, p in ema], [source[k].data for k, _ in ema])
+        ema_params, source_params = self._ema_pairs
+        torch._foreach_mul_(ema_params, decay)
+        torch._foreach_add_(ema_params, source_params, alpha=1 - decay)
 
     # ---------------------------------------------------------------- evaluation
     def _eval_net(self):

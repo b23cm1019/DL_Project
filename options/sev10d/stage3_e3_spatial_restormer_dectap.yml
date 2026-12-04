@@ -1,0 +1,95 @@
+# Sev10D Stage 3 screen E3_spatial (RESTORMER, DCPT decoder tap, CDD-11): + spatial condition map -> spatial FiLM (SFT) at middle + decoder
+# One change from the previous step of the chain E2 -> E3 -> E5; everything else identical across E2/E3/E5:
+# same Stage-2 init (P3), same cached conditions, seed 0, same crop sequence, DCPT fine-tuning recipe
+# (AdamW 3e-4, cosine on the 750k curve, batch 32, 128 crops, grad clip 0.01, EMA 0.999, L1, all 13,013
+# CDD-11 training images, final checkpoint). Screens stop at 100k; set total_iter: 750000 for the final run.
+# Monitoring uses 220 carved-val TRAIN images (also in train_full); the official test set is evaluated
+# only afterwards with scripts/sev10d/evaluate_stage3.py.
+# Restormer speed settings, identical for every screen (so comparisons stay matched): bf16 autocast
+# (weights, optimizer, EMA, losses, condition path, SFT and output residual in fp32), fused LayerNorm
+# (same math), torch.compile; micro-batch 16 x accumulation 2 = 32 per update (fits an A6000 as well;
+# on a 96 GB Blackwell 32 x 1 is the same computation and faster).
+name: Sev10D_S3_E3_spatial_Restormer_DecTap_100k
+model_type: SpatialConditionFinetuneModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+find_unused_parameters: false
+
+datasets:
+  train:
+    name: cdd11_full_train
+    type: Sev10DConditionedDataset
+    phase: train
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/stage3_cdd11_restormer_dectap/manifests/train_full.jsonl
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  val:
+    name: cdd11_monitor_train_split
+    type: Sev10DConditionedDataset
+    phase: val
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/stage3_cdd11_restormer_dectap/manifests/monitor.jsonl
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 12
+  batch_size_per_gpu: 16
+  dataset_enlarge_ratio: 1
+  pin_memory: true
+  persistent_workers: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: SpatialConditionedRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+  cond_channels: 29
+  global_dim: 28
+  embed_dim: 64
+  condition: spatial         # Z = cond_encoder(29-ch map at H/8) + global_encoder(28-D)
+  experts: none
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/experiments/Sev10D_S3_E3_spatial_Restormer_DecTap_100k
+  pretrain_network_g: /scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_DecTap/models/net_g_latest.pth
+  param_key_g: params
+  strict_load_g: false        # only the new condition modules are missing; all start as identity
+  resume_state: null
+
+grad_clip: 0.01
+train:
+  accumulation_steps: 2
+  amp: bf16
+  fused_layernorm: true
+  compile: true
+  encoder_prefixes: [patch_embed, encoder_level1, down1_2, encoder_level2, down2_3, encoder_level3, down3_4, latent]
+  ema_decay: 0.999
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  condition_lr_mult: 1.0
+  encoder_lr_mult: 1.0
+  scheduler: {type: CosineAnnealingRestartLR, periods: [750000], restart_weights: [1], eta_min: 1.0e-6}
+  total_iter: 100000
+  warmup_iter: -1             # as DCPT
+  fft_loss_weight: 0.0        # L1 only, as DCPT
+  balance_loss_weight: 0.0
+val: {val_freq: 25000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 25000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29762}

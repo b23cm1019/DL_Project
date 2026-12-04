@@ -89,7 +89,9 @@ class ConcatDataset(Dataset[T_co]):
                 idx - self.cumulative_sizes[dataset_idx - 1]
             ) % self.datasets_length[dataset_idx]
         data = self.datasets[dataset_idx][sample_idx]
-        data["dataset_idx"] = dataset_idx
+        # DCPT uses the child index as its class label. A dataset that provides its own class label
+        # (Sev10DDataset Stream A: the degradation type) keeps it.
+        data.setdefault("dataset_idx", dataset_idx)
         return data
 
     @property

@@ -1,0 +1,118 @@
+# Sev10D Stage 1 (P3, proposed, RESTORMER arm, DCPT decoder tap): DCPT pre-training with DCPT's DECODER feature tap and a
+# dense ordinal severity head. Per iteration, exactly DCPT's two passes: identity net_g(gt) -> gt (L1),
+# and net_g(lq) through the whole network, its decoder-level outputs feeding the severity head.
+# Every batch = 16 Stream A (DCPT's real 10D data, image-level type labels, uniform over 10 types)
+#             + 16 Stream B (Sev10D synthetic: exact image-level severity + dense per-cell maps).
+# DCPT-matched optimisation: AdamW 3e-4 (backbone) / 1e-4 (head), constant LR, 100k, batch 32, 128 crops.
+# One GPU: micro-batch 16 (8 A + 8 B) x accumulation 2 = 32 per update (16 A + 16 B), fp32, as the earlier
+# Restormer Stage 1. Needs a 96 GB Blackwell: two full passes per step ran out of memory on a 48 GB A6000. Restormer tap (DCPT hook_names: decoder_level): decoder levels 1/2/3, level 1 before
+# refinement -> 96@H, 96@H/2, 192@H/4; the head's final DCPT transition brings the map to H/8.
+name: Sev10D_Stage1_Restormer_DecTap
+model_type: Sev10DPretrainModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+analysis_tap: decoder      # DCPT's hook point (decoder levels 1/2/3)
+
+datasets:
+  train_a:
+    name: sev10d_streamA
+    type: Sev10DDataset
+    stream: A
+    phase: train
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/real/streamA_train.jsonl
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+    return_map: true          # unlabelled maps (-1) so A and B samples collate together
+  train_b:
+    name: sev10d_streamB
+    type: Sev10DDataset
+    stream: B
+    phase: train
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/data/manifests/train.jsonl
+    map_manifest: /scratch/p26cs0003/krish/sev10d_v1/data/maps/train.jsonl
+    map_edges: /scratch/p26cs0003/krish/sev10d_v1/data/maps/map_edges.json
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  val_b:
+    name: sev10d_streamB_val
+    type: Sev10DDataset
+    stream: B
+    phase: val
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/data/manifests/val.jsonl
+    map_manifest: /scratch/p26cs0003/krish/sev10d_v1/data/maps/val.jsonl
+    map_edges: /scratch/p26cs0003/krish/sev10d_v1/data/maps/map_edges.json
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 8       # submitted with 8 CPUs (cn07 CPU-limited); Stage 1 waits ~0.002 s/update on data
+  batch_size_per_gpu: 16
+  dataset_enlarge_ratio: 1
+  sampler_type: stream_mixed
+  persistent_workers: true   # workers survive epoch boundaries (no respawn / prefetch refill)
+  stream_per_batch: {A: 8, B: 8}
+  pin_memory: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: FeatureTapRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+network_extractor:
+  type: DecoderTapSeverityHead
+  feature_dims: [96, 96, 192]        # decoder levels 1, 2, 3 fine -> coarse (DCPT's hook, reversed)
+  map_level: after_down              # H/4 -> H/8 through DCPT's final transition
+  # slim head (DCPT-style fusion, 64 channels). DCPT's exact head: width: null, bottleneck_mult: 2.0,
+  # last_stage: true (49M params, 373 GMAC at 512x512 -- it stays in the analysis copy at inference).
+  width: 64
+  bottleneck_mult: 1.0
+  num_res_blocks: 2
+  last_stage: false
+  num_types: 10            # sev10d.types.TYPES order
+  num_bins: 4
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_DecTap
+  pretrain_network_g: null
+  pretrain_network_extractor: null
+  strict_load_g: true
+  strict_load_extractor: true
+  resume_state: null
+
+train:
+  fused_layernorm: true      # speed only: one F.layer_norm kernel, same math as Restormer's LayerNorm
+  accumulation_steps: 2
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  optim_extractor: {type: AdamW, lr: 1.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  scheduler: {type: ConstantLR}
+  total_iter: 100000
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+  identity_loss_weight: 1.0
+  severity_loss_weight: 1.0     # image-level ordinal (Stream B)
+  type_loss_weight: 0.25        # image-level presence (known labels, both streams)
+  dense_loss_weight: 1.0        # per-cell presence + local ordinal (Stream B maps)
+  weak_map_loss_weight: 0.25    # top-k pooled map presence (Stream A)
+  presence_only_types: [8]      # mosaic: no ordinal scale
+val: {val_freq: 25000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 10000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29751}

@@ -127,6 +127,63 @@ class CompositionBalancedSampler(Sampler):
         self.epoch = epoch
 
 
+class StreamMixedBatchSampler(Sampler):
+    """Sev10D: every batch holds exactly ``stream_per_batch[s]`` samples from each stream ``s``.
+
+    Children of the ConcatDataset declare ``stream`` (e.g. "A", "B", "cdd11") and expose ``records``.
+    Within a stream, samples cycle uniformly over groups: Stream A by degradation ``type`` (uniform over
+    the 10 types), other streams by composition. Whole global batches are sharded by DDP rank so each
+    rank keeps the exact stream ratio.
+    """
+
+    def __init__(self, dataset, num_replicas, rank, batch_size, stream_per_batch):
+        if batch_size != sum(stream_per_batch.values()):
+            raise ValueError("batch_size_per_gpu must equal the sum of stream_per_batch")
+        if not hasattr(dataset, "datasets"):
+            raise TypeError("StreamMixedBatchSampler requires ConcatDataset")
+        self.num_replicas, self.rank, self.batch_size = num_replicas, rank, batch_size
+        self.stream_per_batch = dict(stream_per_batch)
+        self.epoch = 0
+        self.groups = {s: defaultdict(list) for s in self.stream_per_batch}
+        offset = 0
+        for child in dataset.datasets:
+            stream = getattr(child, "stream", None)
+            if stream not in self.groups:
+                raise ValueError(f"child stream {stream!r} not in stream_per_batch {list(self.groups)}")
+            for index, record in enumerate(child.records):
+                key = record["type"] if stream == "A" else _category(record)
+                self.groups[stream][key].append(offset + index)
+            offset += len(child)
+        self.groups = {s: dict(g) for s, g in self.groups.items()}
+        for s, g in self.groups.items():
+            if not g:
+                raise ValueError(f"stream {s} has no records")
+        self.num_batches = math.ceil(len(dataset) / (batch_size * num_replicas))
+
+    def __iter__(self):
+        rng = random.Random(self.epoch)
+        pools, positions = {}, {}
+        for groups in self.groups.values():
+            for name, values in groups.items():
+                key = (id(groups), name)
+                pools[key] = list(values)
+                rng.shuffle(pools[key])
+                positions[key] = 0
+        for global_batch_index in range(self.num_batches * self.num_replicas):
+            batch = []
+            for stream, count in self.stream_per_batch.items():
+                batch += FixedMixedSourceBatchSampler._draw(self.groups[stream], count, rng, pools, positions)
+            rng.shuffle(batch)
+            if global_batch_index % self.num_replicas == self.rank:
+                yield batch
+
+    def __len__(self):
+        return self.num_batches
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+
 class FixedMixedSourceBatchSampler(Sampler):
     """Yield fixed CDD/synthetic batches for Stage 2 replay.
 

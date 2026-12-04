@@ -66,10 +66,27 @@ class LayerNorm(nn.Module):
             self.body = BiasFree_LayerNorm(dim)
         else:
             self.body = WithBias_LayerNorm(dim)
+        # Opt-in speed switch (see enable_fused_layernorm): one fused kernel with the
+        # same math as WithBias_LayerNorm. Not a parameter, so checkpoints are unchanged.
+        self.fused = False
 
     def forward(self, x):
+        if self.fused:
+            body = self.body
+            y = F.layer_norm(x.permute(0, 2, 3, 1), body.normalized_shape, body.weight, body.bias, 1e-6)
+            return y.permute(0, 3, 1, 2).contiguous()
         h, w = x.shape[-2:]
         return to_4d(self.body(to_3d(x)), h, w)
+
+
+def enable_fused_layernorm(network):
+    """Switch every WithBias LayerNorm in ``network`` to F.layer_norm; returns the count."""
+    count = 0
+    for module in network.modules():
+        if isinstance(module, LayerNorm) and isinstance(module.body, WithBias_LayerNorm):
+            module.fused = True
+            count += 1
+    return count
 
 
 class FeedForward(nn.Module):

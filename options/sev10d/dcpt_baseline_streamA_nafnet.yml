@@ -1,0 +1,76 @@
+# Matched in-house DCPT baseline for Sev10D: paper-faithful DCPT pre-training on Stream A ONLY
+# (DCPT's own 10D data, leakage-screened), 10 flat classes = degradation type, uniform over types.
+# Same backbone/optimiser/iterations/batch as Sev10D Stage 1, so Stage-1 data scenes are identical;
+# the only differences are Stream B and the severity-aware head/loss.
+name: DCPT_NAFNet_Sev10D_StreamA_100k
+model_type: DCPTModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: true
+
+datasets:
+  train_a:
+    name: sev10d_streamA
+    type: Sev10DDataset
+    stream: A
+    phase: train
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/real/streamA_train.jsonl
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  val_a:                       # construction only; val_freq is beyond total_iter (DCPT pre-training has no val)
+    name: sev10d_streamA_monitor
+    type: Sev10DDataset
+    stream: A
+    phase: val
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/real/streamA_train.jsonl
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 8
+  batch_size_per_gpu: 32
+  dataset_enlarge_ratio: 1
+  sampler_type: stream_mixed
+  stream_per_batch: {A: 32}
+  pin_memory: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 2
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: NAFNet
+  width: 64
+  enc_blk_nums: [1, 1, 1, 28]
+  middle_blk_num: 1
+  dec_blk_nums: [1, 1, 1, 1]
+  window_size: 16
+find_unused_parameters: false
+hook_names: decoder
+network_dc:
+  type: PromptIR_NoImg_DC
+  feature_dims: [64, 128, 256, 512]
+  num_classes: 10
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/experiments/DCPT_NAFNet_Sev10D_StreamA_100k
+  pretrain_network_g: null
+  strict_load_g: false
+  resume_state: null
+
+train:
+  ema_decay: 0.999
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  optim_dc: {type: AdamW, lr: 1.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  scheduler: {type: ConstantLR}
+  total_iter: 100000
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+  classify_opt: {type: FocalLoss, gamma: 2.0}
+val: {val_freq: 1000000000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 10000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29733}

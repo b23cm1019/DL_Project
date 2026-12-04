@@ -15,6 +15,7 @@ from basicsr.data.data_sampler import (
     CompositionBalancedSampler,
     EnlargedSampler,
     FixedMixedSourceBatchSampler,
+    StreamMixedBatchSampler,
 )
 
 
@@ -52,6 +53,16 @@ def create_train_val_dataloader(opt, logger):
             dataloader_opt["batch_size_per_gpu"],
             dataloader_opt["cdd_per_batch"],
             dataloader_opt["synthetic_per_batch"],
+        )
+        batch_sampler = train_sampler
+    elif sampler_type == "stream_mixed":
+        # Sev10D: fixed per-stream counts in every batch, e.g. {A: 16, B: 16} or {cdd11: 8, B: 8}.
+        train_sampler = StreamMixedBatchSampler(
+            train_set,
+            opt["world_size"],
+            opt["rank"],
+            dataloader_opt["batch_size_per_gpu"],
+            dataloader_opt["stream_per_batch"],
         )
         batch_sampler = train_sampler
     else:

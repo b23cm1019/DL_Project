@@ -86,7 +86,12 @@ class SeverityConditionedFullRestormer(FeatureTapRestormer):
 
     @staticmethod
     def _film(film, feature, embedding):
-        return feature if embedding is None else film(feature, embedding)
+        if embedding is None:
+            return feature
+        # fp32 even under bf16 autocast: 1 + scale in bf16 rounds to steps of ~0.008,
+        # which would blur small severity modulations. No-op in fp32 training/eval.
+        with torch.autocast(device_type=feature.device.type, enabled=False):
+            return film(feature.float(), embedding.float())
 
     def forward(self, image, logits=None, condition_keep=None,
                 return_degradation_features=False, return_condition=False):
@@ -95,7 +100,9 @@ class SeverityConditionedFullRestormer(FeatureTapRestormer):
         if return_degradation_features:
             return [enc1, enc2, enc3], latent
 
-        e, info = self._condition(logits, image.shape[0], image.device, condition_keep)
+        with torch.autocast(device_type=image.device.type, enabled=False):  # condition path in fp32
+            e, info = self._condition(None if logits is None else logits.float(), image.shape[0],
+                                      image.device, condition_keep)
         dec_film, skip_film = self.decoder_film, self.skip_film
         latent = self._film(self.middle_film, latent, e)
 
@@ -114,5 +121,6 @@ class SeverityConditionedFullRestormer(FeatureTapRestormer):
 
         if self.scale != 1:
             raise NotImplementedError("scale=1 restoration only")
-        output = (self.output(x) + image)[..., :height, :width]
+        with torch.autocast(device_type=image.device.type, enabled=False):  # final residual in fp32
+            output = (self.output(x.float()) + image)[..., :height, :width]
         return (output, info) if return_condition else output
