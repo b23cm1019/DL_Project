@@ -11,6 +11,34 @@ import cv2
 import numpy as np
 
 
+def _remap_rules():
+    """SEV10D_REMAP="old_prefix=new_prefix[;old2=new2]" moves every absolute path written into manifests,
+    packs refs and configs on one server to where the data lives on another, without editing any file."""
+    rules = []
+    for item in os.environ.get("SEV10D_REMAP", "").replace(",", ";").split(";"):
+        if "=" in item:
+            old, new = item.split("=", 1)
+            if old.strip():
+                rules.append((old.strip().rstrip("/"), new.strip().rstrip("/")))
+    return rules
+
+
+def remap(path):
+    """Apply SEV10D_REMAP to one path (str or Path); unchanged when the variable is unset."""
+    text = str(path)
+    for old, new in _remap_rules():
+        if text == old or text.startswith(old + "/"):
+            return new + text[len(old):]
+    return text
+
+
+def remap_text(text):
+    """Apply SEV10D_REMAP to every occurrence in a config or manifest text."""
+    for old, new in _remap_rules():
+        text = text.replace(old + "/", new + "/")
+    return text
+
+
 def encode_png(image_uint8, compression=3):
     img = cv2.cvtColor(image_uint8, cv2.COLOR_RGB2BGR) if image_uint8.ndim == 3 else image_uint8
     ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, compression])
@@ -50,6 +78,7 @@ class PackReader:
         self._handles, self._pid = {}, os.getpid()
 
     def read_bytes(self, pack, offset, nbytes):
+        pack = remap(pack)
         if os.getpid() != self._pid:            # forked worker: do not share file offsets
             self._handles, self._pid = {}, os.getpid()
         handle = self._handles.get(pack)
@@ -75,7 +104,7 @@ class PackReader:
         """ref = [pack, offset, nbytes] or a plain file path."""
         if isinstance(ref, (list, tuple)):
             return self.read_gray(*ref) if gray else self.read_rgb(*ref)
-        img = cv2.imread(str(ref), cv2.IMREAD_GRAYSCALE if gray else cv2.IMREAD_COLOR)
+        img = cv2.imread(remap(ref), cv2.IMREAD_GRAYSCALE if gray else cv2.IMREAD_COLOR)
         if img is None:
             raise FileNotFoundError(ref)
         img = img if gray else cv2.cvtColor(img, cv2.COLOR_BGR2RGB)

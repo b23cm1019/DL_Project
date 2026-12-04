@@ -17,10 +17,11 @@
 #SBATCH --error=/scratch/p26cs0003/krish/logs/s10_smoke_%j.err
 set -euo pipefail
 : "${VARIANT:?set VARIANT=enctap or VARIANT=dectap}"
-cd /csehome/p26cs0003/krish/projects/DL_Project
-source slurm/_cluster_env.sh
+cd "${SEV10D_REPO:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}}"
+source "${SEV10D_ENV:-slurm/_cluster_env.sh}"
+SLURM_JOB_ID="${SLURM_JOB_ID:-$$}"
 S1_ITERS=${S1_ITERS:-200}; S2_ITERS=${S2_ITERS:-100}; S3_ITERS=${S3_ITERS:-100}
-SM=/scratch/p26cs0003/krish/experiments/_smoke/${VARIANT}_${SLURM_JOB_ID}
+SM="$(python -c "import sys; sys.path.insert(0, '.'); from sev10d.pack import remap; print(remap('/scratch/p26cs0003/krish/experiments/_smoke'))")/${VARIANT}_${SLURM_JOB_ID}"
 mkdir -p "$SM"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 MEMLOG="$SM/gpu_mem.log"
@@ -31,10 +32,12 @@ trap 'kill $MEMPID 2>/dev/null || true' EXIT
 make_cfg() {   # make_cfg <src> <dst> <iters> <stage-tag> [stage3]
   python - "$@" "$SM" <<'PY'
 import sys, yaml
+sys.path.insert(0, ".")
+from sev10d.pack import remap_text
 src, dst, iters, tag = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 stage3 = len(sys.argv) > 6 and sys.argv[5] == "stage3"
 sm = sys.argv[-1]
-opt = yaml.safe_load(open(src))
+opt = yaml.safe_load(remap_text(open(src).read()))
 opt["name"] += "_smoke"
 opt["path"]["experiments_root"] = f"{sm}/{tag}"
 opt["train"]["total_iter"] = iters

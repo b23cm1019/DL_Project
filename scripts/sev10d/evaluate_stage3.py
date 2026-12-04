@@ -21,6 +21,7 @@ from basicsr.archs import build_network  # noqa: E402
 from basicsr.data.sev10d_dataset import Sev10DConditionedDataset  # noqa: E402
 from basicsr.metrics.psnr_ssim import calculate_psnr, calculate_ssim  # noqa: E402
 from basicsr.utils.severity_full_analysis import load_state  # noqa: E402
+from sev10d.pack import remap, remap_text  # noqa: E402
 
 SINGLE, DOUBLE = {"low", "haze", "rain", "snow"}, {"low_haze", "low_rain", "low_snow", "haze_rain", "haze_snow"}
 
@@ -33,17 +34,17 @@ def main():
     parser.add_argument("--manifest", default=None, help="default: test_full.jsonl next to the config's train manifest")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    opt = yaml.safe_load(open(args.config))
+    opt = yaml.safe_load(remap_text(open(args.config).read()))
     if args.manifest is None:
         args.manifest = str(Path(opt["datasets"]["train"]["manifest"]).with_name("test_full.jsonl"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     net = build_network(opt["network_g"])
-    net.load_state_dict(load_state(args.ckpt, args.param_key), strict=True)
+    net.load_state_dict(load_state(remap(args.ckpt), args.param_key), strict=True)
     if opt.get("train", {}).get("fused_layernorm", False):           # speed only, same math
         from basicsr.archs.restormer_arch import enable_fused_layernorm
         enable_fused_layernorm(net)
     net.to(device).eval()
-    data = Sev10DConditionedDataset({"manifest": args.manifest, "phase": "val"})
+    data = Sev10DConditionedDataset({"manifest": remap(args.manifest), "phase": "val"})
     per_image, psnr, ssim = [], defaultdict(list), defaultdict(list)
     with torch.inference_mode():
         for i in range(len(data)):

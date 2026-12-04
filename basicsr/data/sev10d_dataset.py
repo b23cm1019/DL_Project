@@ -21,7 +21,7 @@ from basicsr.utils.registry import DATASET_REGISTRY
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from sev10d import ops  # noqa: E402
-from sev10d.pack import PackReader  # noqa: E402
+from sev10d.pack import PackReader, remap  # noqa: E402
 from sev10d.types import CDD11_KNOWN, INDEX, TYPES  # noqa: E402
 
 cv2.setNumThreads(1)   # each DataLoader worker decodes with one thread; parallelism comes from the workers
@@ -144,7 +144,7 @@ class Sev10DConditionedDataset(data.Dataset):
         self.opt = opt
         self.phase = opt.get("phase", "train")
         self.gt_size = int(opt.get("gt_size", 128))
-        with Path(opt["manifest"]).open() as handle:
+        with Path(remap(opt["manifest"])).open() as handle:
             self.records = [json.loads(l) for l in handle if l.strip()]
         self.reader = PackReader()
 
@@ -189,7 +189,7 @@ class Sev10DDataset(data.Dataset):
         self.source = {"A": "real", "B": "synthetic", "cdd11": "cdd11"}[self.stream]
         self.phase = opt.get("phase", "train")
         self.gt_size = int(opt.get("gt_size", 128))
-        with Path(opt["manifest"]).open() as handle:
+        with Path(remap(opt["manifest"])).open() as handle:
             self.records = [json.loads(l) for l in handle if l.strip()]
         drop = set(opt.get("exclude_settings") or [])
         if drop:
@@ -201,9 +201,9 @@ class Sev10DDataset(data.Dataset):
         if opt.get("map_manifest"):
             if self.stream != "B":
                 raise ValueError("dense maps exist only for Stream B")
-            with Path(opt["map_manifest"]).open() as handle:
+            with Path(remap(opt["map_manifest"])).open() as handle:
                 self.maps = {r["plan_id"]: r for r in (json.loads(l) for l in handle if l.strip())}
-            self.edges = json.loads(Path(opt["map_edges"]).read_text())
+            self.edges = json.loads(Path(remap(opt["map_edges"])).read_text())
             missing = sum(r["plan_id"] not in self.maps for r in self.records)
             if missing:
                 raise ValueError(f"{missing} records have no dense map in {opt['map_manifest']}")

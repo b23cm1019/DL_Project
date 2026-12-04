@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from basicsr.archs import build_network  # noqa: E402
 from basicsr.archs.decoder_tap_severity_head_arch import tap_features  # noqa: E402
 from basicsr.utils.severity_full_analysis import cdd11_test_records, load_state, read_rgb_tensor  # noqa: E402
-from sev10d.pack import PackWriter  # noqa: E402
+from sev10d.pack import PackWriter, remap, remap_text  # noqa: E402
 from sev10d.types import TYPES  # noqa: E402
 import zlib  # noqa: E402
 
@@ -48,7 +48,7 @@ def condition_channels(logits):
 class AnalysisCopy(torch.nn.Module):
     def __init__(self, config, generator, extractor):
         super().__init__()
-        opt = yaml.safe_load(open(config))
+        opt = yaml.safe_load(remap_text(open(config).read()))
         self.trunk = build_network(opt["network_g"])
         self.head = build_network(opt["network_extractor"])
         self.tap = opt.get("analysis_tap", "decoder")
@@ -71,7 +71,7 @@ class AnalysisCopy(torch.nn.Module):
 def annotate(model, rows, device, writer, label):
     out, start = [], time.time()
     for n, row in enumerate(rows):
-        image = read_rgb_tensor(row["lq_path"])[None].to(device)
+        image = read_rgb_tensor(remap(row["lq_path"]))[None].to(device)
         map_logits, image_logits = model(image)
         chans, entropy = condition_channels(map_logits.float())
         cond = torch.cat([chans, entropy[None]]).clamp(0, 1).mul(255).round().byte().cpu().numpy()
@@ -107,9 +107,10 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = AnalysisCopy(args.config, args.generator, args.extractor).to(device)
 
-    read = lambda p: [json.loads(l) for l in open(p) if l.strip()]  # noqa: E731
+    read = lambda p: [json.loads(remap_text(l)) for l in open(remap(p)) if l.strip()]  # noqa: E731
     carved = read(CDD_MANIFESTS / "val.jsonl")
-    train_rows, test_rows = read(CDD_MANIFESTS / "train.jsonl") + carved, cdd11_test_records()
+    train_rows = read(CDD_MANIFESTS / "train.jsonl") + carved
+    test_rows = cdd11_test_records(remap("/scratch/p26cs0003/krish/datasets/CDD11/test"))
     if args.limit:
         train_rows, test_rows = train_rows[:args.limit], test_rows[:args.limit]
     assert len({r["id"] for r in train_rows}) == len(train_rows), "duplicate training ids"

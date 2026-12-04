@@ -8,6 +8,11 @@
 #   AUTO_RESUME=1   resume from the latest training state
 #   SMOKE_ITERS=N   GPU smoke run: same config, N iterations, no validation, separate *_smoke experiment dir
 #   POST_CACHE=1    after training, cache Stage 3 conditions with the final Stage 2 checkpoints (same GPU)
+# Another server (with or without Slurm): run from the repo with plain bash, e.g.
+#   SEV10D_ENV=/path/activate_env.sh SEV10D_REMAP="/scratch/p26cs0003/krish=/data/krish" \
+#   CONFIG=options/sev10d/stage3_e3_spatial_restormer_enctap.yml bash slurm/sev10d/train.sh
+#   SEV10D_ENV    script to source instead of slurm/_cluster_env.sh (activates the Python env)
+#   SEV10D_REMAP  old=new path prefix(es) applied to the config and to every manifest/pack path read
 #SBATCH --job-name=s10_train
 #SBATCH --partition=phd
 #SBATCH --nodelist=cn07
@@ -21,8 +26,22 @@
 #SBATCH --error=/scratch/p26cs0003/krish/logs/s10_train_%j.err
 set -euo pipefail
 : "${CONFIG:?set CONFIG=options/sev10d/<config>.yml}"
-cd /csehome/p26cs0003/krish/projects/DL_Project
-source slurm/_cluster_env.sh
+cd "${SEV10D_REPO:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}}"
+source "${SEV10D_ENV:-slurm/_cluster_env.sh}"
+JOB_ID="${SLURM_JOB_ID:-$$}"
+
+# Another server: rewrite this cluster's absolute paths in a private copy of the config.
+if [[ -n "${SEV10D_REMAP:-}" ]]; then
+  REMAP_CONFIG="${TMPDIR:-/tmp}/$(basename "${CONFIG%.yml}")_remap_${JOB_ID}.yml"
+  python - "$CONFIG" "$REMAP_CONFIG" <<'PY'
+import sys
+sys.path.insert(0, ".")
+from sev10d.pack import remap_text
+open(sys.argv[2], "w").write(remap_text(open(sys.argv[1]).read()))
+PY
+  CONFIG="$REMAP_CONFIG"
+  echo "[INFO] paths remapped (${SEV10D_REMAP}): $CONFIG"
+fi
 
 # GPU guard: MIN_GPU_MEM_GB=90 makes the job exit at once (code 3, before any training) when Slurm hands
 # it a smaller GPU (cn07's GPUs have no gres types, so a queued job takes whichever GPU frees first).
@@ -36,9 +55,9 @@ if [[ -n "${MIN_GPU_MEM_GB:-}" ]]; then
 fi
 
 if [[ -n "${SMOKE_ITERS:-}" ]]; then
-  SMOKE_DIR=/scratch/p26cs0003/krish/experiments/_smoke
+  SMOKE_DIR="$(python -c "import sys; sys.path.insert(0, '.'); from sev10d.pack import remap; print(remap('/scratch/p26cs0003/krish/experiments/_smoke'))")"
   mkdir -p "$SMOKE_DIR"
-  SMOKE_CONFIG="$SMOKE_DIR/$(basename "${CONFIG%.yml}")_smoke_${SLURM_JOB_ID}.yml"
+  SMOKE_CONFIG="$SMOKE_DIR/$(basename "${CONFIG%.yml}")_smoke_${JOB_ID}.yml"
   python - "$CONFIG" "$SMOKE_CONFIG" "$SMOKE_ITERS" <<'PY'
 import sys, yaml
 src, dst, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -72,7 +91,7 @@ RESUME=()
 [[ "${AUTO_RESUME:-0}" == "1" ]] && RESUME=(--auto_resume)
 # Job-specific rendezvous port. _cluster_env.sh exports MASTER_PORT=29500 for everyone, which made two of
 # our jobs on the same node collide (49333: EADDRINUSE); only SEV10D_PORT may override.
-PORT="${SEV10D_PORT:-$((20000 + (SLURM_JOB_ID % 40000)))}"
+PORT="${SEV10D_PORT:-$((20000 + (JOB_ID % 40000)))}"
 export MASTER_PORT="$PORT"
 python -m torch.distributed.run --nproc_per_node=1 --master-port "$PORT" \
   basicsr/severity_train.py -opt "$CONFIG" --launcher pytorch "${RESUME[@]}"
