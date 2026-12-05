@@ -7,7 +7,10 @@
 # Options (environment):
 #   AUTO_RESUME=1   resume from the latest training state
 #   SMOKE_ITERS=N   GPU smoke run: same config, N iterations, no validation, separate *_smoke experiment dir
-#   POST_CACHE=1    after training, cache Stage 3 conditions with the final Stage 2 checkpoints (same GPU)
+#   POST_CACHE=1    after training, cache Stage 3 conditions with the final Stage 2 checkpoints (same GPU);
+#                   a config with `legacy_cache: {backbone, num_types}` uses the old Plan B cache script
+#   NEXT_CONFIG="a.yml [b.yml ...]"   after CONFIG (and its cache), train each of these in turn with
+#                   --auto_resume (e.g. Plan B phase 2 resuming phase 1 in the same experiment directory)
 # Another server (with or without Slurm): run from the repo with plain bash, e.g.
 #   SEV10D_ENV=/path/activate_env.sh SEV10D_REMAP="/scratch/p26cs0003/krish=/data/krish" \
 #   CONFIG=options/sev10d/stage3_e3_spatial_restormer_enctap.yml bash slurm/sev10d/train.sh
@@ -31,17 +34,19 @@ source "${SEV10D_ENV:-slurm/_cluster_env.sh}"
 JOB_ID="${SLURM_JOB_ID:-$$}"
 
 # Another server: rewrite this cluster's absolute paths in a private copy of the config.
-if [[ -n "${SEV10D_REMAP:-}" ]]; then
-  REMAP_CONFIG="${TMPDIR:-/tmp}/$(basename "${CONFIG%.yml}")_remap_${JOB_ID}.yml"
-  python - "$CONFIG" "$REMAP_CONFIG" <<'PY'
+remap_config() {   # remap_config <config>: prints the config path to use
+  if [[ -z "${SEV10D_REMAP:-}" ]]; then echo "$1"; return; fi
+  local out="${TMPDIR:-/tmp}/$(basename "${1%.yml}")_remap_${JOB_ID}.yml"
+  python - "$1" "$out" <<'PY'
 import sys
 sys.path.insert(0, ".")
 from sev10d.pack import remap_text
 open(sys.argv[2], "w").write(remap_text(open(sys.argv[1]).read()))
 PY
-  CONFIG="$REMAP_CONFIG"
-  echo "[INFO] paths remapped (${SEV10D_REMAP}): $CONFIG"
-fi
+  echo "[INFO] paths remapped (${SEV10D_REMAP}): $out" >&2
+  echo "$out"
+}
+CONFIG="$(remap_config "$CONFIG")"
 
 # GPU guard: MIN_GPU_MEM_GB=90 makes the job exit at once (code 3, before any training) when Slurm hands
 # it a smaller GPU (cn07's GPUs have no gres types, so a queued job takes whichever GPU frees first).
@@ -74,6 +79,7 @@ PY
 fi
 
 # Preflight: every manifest / map / edges / pretrained checkpoint the config names must exist now.
+# (NEXT_CONFIG stages read outputs of the stages before them, so only CONFIG is checked here.)
 python - "$CONFIG" <<'PY'
 import sys, yaml
 from pathlib import Path
@@ -97,7 +103,21 @@ python -m torch.distributed.run --nproc_per_node=1 --master-port "$PORT" \
   basicsr/severity_train.py -opt "$CONFIG" --launcher pytorch "${RESUME[@]}"
 
 if [[ "${POST_CACHE:-0}" == "1" && -z "${SMOKE_ITERS:-}" ]]; then
-  read -r ROOT_DIR CACHE_OUT < <(python -c "import yaml,sys; o=yaml.safe_load(open(sys.argv[1])); print(o['path']['experiments_root'], o['cache_out'])" "$CONFIG")
-  python scripts/sev10d/cache_conditions.py --config "$CONFIG" --out "$CACHE_OUT" \
-    --generator "$ROOT_DIR/models/net_g_latest.pth" --extractor "$ROOT_DIR/models/net_extractor_latest.pth"
+  read -r ROOT_DIR CACHE_OUT LEGACY_BACKBONE LEGACY_TYPES < <(python -c "import yaml,sys; o=yaml.safe_load(open(sys.argv[1])); l=o.get('legacy_cache') or {}; print(o['path']['experiments_root'], o['cache_out'], l.get('backbone', '-'), l.get('num_types', '-'))" "$CONFIG")
+  if [[ "$LEGACY_BACKBONE" != "-" ]]; then   # previous (Plan B) pipeline: inline logits, old cache script
+    python scripts/cache_severity_full_conditions.py --backbone "$LEGACY_BACKBONE" --num_types "$LEGACY_TYPES" \
+      --out "$CACHE_OUT" --generator "$ROOT_DIR/models/net_g_latest.pth" --extractor "$ROOT_DIR/models/net_extractor_latest.pth"
+  else
+    python scripts/sev10d/cache_conditions.py --config "$CONFIG" --out "$CACHE_OUT" \
+      --generator "$ROOT_DIR/models/net_g_latest.pth" --extractor "$ROOT_DIR/models/net_extractor_latest.pth"
+  fi
+fi
+
+if [[ -n "${NEXT_CONFIG:-}" && -z "${SMOKE_ITERS:-}" ]]; then
+  for NEXT in $NEXT_CONFIG; do
+    NEXT="$(remap_config "$NEXT")"
+    echo "[INFO] next stage (auto-resume): $NEXT"
+    python -m torch.distributed.run --nproc_per_node=1 --master-port "$PORT" \
+      basicsr/severity_train.py -opt "$NEXT" --launcher pytorch --auto_resume
+  done
 fi

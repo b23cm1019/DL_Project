@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from torch.utils import data
 
-from basicsr.data.severity_dcpt_dataset import _read_rgb
+from basicsr.data.severity_dcpt_dataset import _read_rgb, remap
 from basicsr.data.transforms import augment, paired_random_crop
 from basicsr.utils.registry import DATASET_REGISTRY
 
@@ -21,7 +21,7 @@ class SeverityConditionedPairedDataset(data.Dataset):
         self.opt = opt
         self.phase = opt.get("phase", "train")
         self.gt_size = int(opt.get("gt_size", 128))
-        with Path(opt["manifest"]).open() as handle:
+        with Path(remap(opt["manifest"])).open() as handle:   # image paths inside go through _read_rgb -> remap
             self.records = [json.loads(line) for line in handle if line.strip()]
         if not self.records:
             raise ValueError(f"Empty manifest: {opt['manifest']}")

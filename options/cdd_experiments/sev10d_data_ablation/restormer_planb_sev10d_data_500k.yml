@@ -1,0 +1,99 @@
+# DATA ABLATION of the previous (Plan B) Restormer pipeline -- Stage 3, ONE config from update 0.
+# Text copy of the config that ran SevFull_PlanB_Restormer_Full750k from 100k on (restormer_planb_full750k.yml:
+# bf16 autocast, fused LayerNorm, torch.compile, micro-batch 32 x accumulation 1, same 750k cosine), with ONLY:
+#   * conditions cached from the Sev10D-data Stage 2, init from that Stage 2, num_types: 10 (calibrator 16 -> 40
+#     params, projector input 16 -> 40, null logits 10 x 4), name / experiments_root
+#   * total_iter 500000 (stop at 500k; the schedule stays the 750k cosine, so the 100k / 500k checkpoints see the
+#     same LR as net_g_100000 / net_g_500000 of the old run; for 750k later: total_iter 750000 + AUTO_RESUME=1)
+# Precision differs from the old run for updates 0-100k ONLY: the old run used fp32 16x2 there and switched to
+# this bf16 32x1 setting at 100k; here bf16 32x1 is used from update 0 (user decision, 2026-12-05).
+# Same effective batch 32; fused LayerNorm and compile are the same math; the FiLM/condition path and the output
+# residual stay fp32 under autocast.
+name: SevFull_PlanB_Restormer_Sev10DData_500k
+model_type: SeverityFullFinetuneModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+find_unused_parameters: false
+
+datasets:
+  train:
+    name: cdd11_full_train
+    type: SeverityConditionedPairedDataset
+    manifest: /scratch/p26cs0003/krish/sevdcpt/severity_full_restormer_sev10d_data/manifests/train_full.jsonl
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  val:
+    name: cdd11_test_subset
+    type: SeverityConditionedPairedDataset
+    manifest: /scratch/p26cs0003/krish/sevdcpt/severity_full_restormer_sev10d_data/manifests/val_subset.jsonl
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 8
+  batch_size_per_gpu: 32
+  dataset_enlarge_ratio: 1
+  pin_memory: true
+  persistent_workers: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: SeverityConditionedFullRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+  num_types: 10                  # was 4 (Sev10D label space)
+  num_bins: 4
+  adapter_dim: 128
+  condition_mode: full
+  use_gate: true
+  use_calibrator: true
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/sevdcpt/experiments/SevFull_PlanB_Restormer_Sev10DData_500k
+  # Restormer Stage 2: identical parameter names; new modules start as identity.
+  pretrain_network_g: /scratch/p26cs0003/krish/sevdcpt/experiments/SeverityRestormer_Stage2_CDDAdapt_Sev10DData_1gpu/models/net_g_latest.pth
+  param_key_g: params
+  strict_load_g: false
+  resume_state: null
+
+grad_clip: 0.01
+train:
+  # `total_iter`, cosine scheduling, EMA, validation and checkpoint frequencies
+  # all remain measured in completed optimizer updates.
+  accumulation_steps: 1
+  amp: bf16                 # from update 0 (the old run: fp32 for 0-100k)
+  fused_layernorm: true
+  compile: true             # set false if compilation fails; the rest still applies
+  ema_decay: 0.999
+  encoder_prefixes: [patch_embed, encoder_level1, down1_2, encoder_level2, down2_3, encoder_level3, down3_4, latent]
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  condition_lr_mult: 1.0
+  encoder_lr_mult: 1.0
+  scheduler: {type: CosineAnnealingRestartLR, periods: [750000], restart_weights: [1], eta_min: 1.0e-6}
+  total_iter: 500000
+  warmup_iter: -1           # as DCPT / NAFNet Plan B
+  fft_loss_weight: 0.0      # L1 only, as DCPT (clean attribution)
+  kl_loss_weight: 0.01
+  condition_dropout: 0.0
+  condition_dropout_warmup: 0
+val: {val_freq: 25000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 25000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29663}

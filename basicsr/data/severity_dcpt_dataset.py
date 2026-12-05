@@ -1,5 +1,6 @@
 """Paired datasets for the severity-aware, paper-faithful DCPT pipeline."""
 import json
+import sys
 from pathlib import Path
 
 import cv2
@@ -9,9 +10,12 @@ from torch.utils import data
 from basicsr.data.transforms import augment, paired_random_crop
 from basicsr.utils.registry import DATASET_REGISTRY
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from sev10d.pack import remap  # noqa: E402  (SEV10D_REMAP: run on another server; no-op when unset)
+
 
 def _read_rgb(path):
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    image = cv2.imread(remap(str(path)), cv2.IMREAD_COLOR)
     if image is None:
         raise FileNotFoundError(path)
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB).astype("float32") / 255.0
@@ -37,7 +41,7 @@ class SeverityDCPTPairedDataset(data.Dataset):
         self.types = tuple(opt.get("degradation_types", ("low", "haze", "rain", "snow")))
         self.gt_size = int(opt.get("gt_size", 128))
         self.scale = int(opt.get("scale", 1))
-        with Path(opt["manifest"]).open() as handle:
+        with Path(remap(opt["manifest"])).open() as handle:
             self.records = [json.loads(line) for line in handle if line.strip()]
         if not self.records:
             raise ValueError(f"Empty manifest: {opt['manifest']}")

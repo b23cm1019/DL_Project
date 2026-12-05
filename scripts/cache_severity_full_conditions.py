@@ -17,7 +17,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from basicsr.utils.severity_full_analysis import (  # noqa: E402
-    STAGE2_DIR, AnalysisCopy, cdd11_test_records, read_rgb_tensor,
+    STAGE2_DIR, AnalysisCopy, cdd11_test_records, read_rgb_tensor, remap,
 )
 
 MANIFESTS = Path("/scratch/p26cs0003/krish/stage0_official_r4_improved/manifests")
@@ -25,7 +25,7 @@ SYNTHETIC_VAL = Path("/scratch/p26cs0003/krish/severity_cdd11_lsdir_outdoor_v1/d
 
 
 def read_jsonl(path):
-    with open(path) as handle:
+    with open(remap(str(path))) as handle:   # SEV10D_REMAP; image paths are remapped when read
         return [json.loads(line) for line in handle if line.strip()]
 
 
@@ -110,11 +110,14 @@ def main():
     parser.add_argument("--temperature_samples", type=int, default=2000)
     parser.add_argument("--limit", type=int, default=0, help="debug: rows per split")
     parser.add_argument("--backbone", default="nafnet", choices=["nafnet", "restormer"])
+    parser.add_argument("--num_types", type=int, default=4, help="10 for the Sev10D-data ablation (Sev10D TYPES order)")
     args = parser.parse_args()
+    if args.temperature_fit and args.num_types != 4:
+        parser.error("--temperature_fit reads the 4-type LSDIR synthetic val set; Plan B does not use temperatures")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = AnalysisCopy(args.generator, args.extractor, backbone=args.backbone).to(device)
-    out = Path(args.out)
+    model = AnalysisCopy(args.generator, args.extractor, backbone=args.backbone, num_types=args.num_types).to(device)
+    out = Path(remap(args.out))
 
     train_rows = read_jsonl(MANIFESTS / "train.jsonl") + read_jsonl(MANIFESTS / "val.jsonl")
     test_rows = cdd11_test_records()
@@ -133,7 +136,7 @@ def main():
     write_jsonl(out / "manifests" / "test_full.jsonl", test)
     write_jsonl(out / "manifests" / "val_subset.jsonl", val_subset)
 
-    report = {"backbone": args.backbone, "train_rows": len(train), "test_rows": len(test), "val_rows": len(val_subset),
+    report = {"backbone": args.backbone, "num_types": args.num_types, "train_rows": len(train), "test_rows": len(test), "val_rows": len(val_subset),
               "generator": args.generator, "extractor": args.extractor}
     report.update(crop_gap(model, train, device, args.gap_samples))
     if args.temperature_fit:

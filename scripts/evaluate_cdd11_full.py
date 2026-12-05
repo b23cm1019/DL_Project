@@ -31,7 +31,7 @@ from basicsr.archs.severity_conditioned_full_nafnet_arch import SeverityConditio
 from basicsr.metrics.psnr_ssim import calculate_psnr, calculate_ssim  # noqa: E402
 from basicsr.utils.severity_full_analysis import (  # noqa: E402
     CDD11_SETTINGS, EXTRACTOR_ARGS, NAFNET_ARGS, RESTORMER_ARGS, STAGE2_DIR, AnalysisCopy, cdd11_test_records,
-    load_state, read_rgb_tensor,
+    load_state, read_rgb_tensor, remap,
 )
 
 TRIPLES = {"low_haze_rain": "L+H+R", "low_haze_snow": "L+H+S"}
@@ -76,8 +76,10 @@ def build(args, device):
         adapter_dim=128,
         condition_mode="constant" if args.constant_condition else "full",
         use_gate=not args.no_gate, use_calibrator=not args.no_calibrator,
-        logit_temperatures=args.temperatures,
+        logit_temperatures=args.temperatures, num_types=args.num_types,
     )
+    if args.temperatures is not None and len(args.temperatures) != args.num_types:
+        raise ValueError(f"--temperatures needs {args.num_types} values")
     if args.backbone == "restormer":
         from basicsr.archs.severity_conditioned_full_restormer_arch import SeverityConditionedFullRestormer
         net = SeverityConditionedFullRestormer(**RESTORMER_ARGS, **full_kwargs)
@@ -86,7 +88,7 @@ def build(args, device):
     missing, unexpected = net.load_state_dict(load_state(args.ckpt, key), strict=False)
     if missing or unexpected:
         print(f"[WARN] missing={missing} unexpected={unexpected}")
-    analysis = AnalysisCopy(args.generator, args.extractor, backbone=args.backbone)
+    analysis = AnalysisCopy(args.generator, args.extractor, backbone=args.backbone, num_types=args.num_types)
     net, analysis = net.to(device).eval(), analysis.to(device)
     shuffled = {}
     if args.shuffle_condition:
@@ -123,7 +125,9 @@ def main():
     parser.add_argument("--no_calibrator", action="store_true")
     parser.add_argument("--no_gate", action="store_true")
     parser.add_argument("--constant_condition", action="store_true", help="evaluate the constant-condition control")
-    parser.add_argument("--temperatures", type=float, nargs=4, default=None)
+    parser.add_argument("--temperatures", type=float, nargs="+", default=None, help="one per type")
+    parser.add_argument("--num_types", type=int, default=4,
+                        help="--mode full: 10 for the Sev10D-data ablation of Plan B (extractor + condition rows)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -134,7 +138,7 @@ def main():
         records = [r for r in records if (seen.__setitem__(r["setting"], seen[r["setting"]] + 1)
                                           or seen[r["setting"]] <= args.limit_per_setting)]
 
-    psnr, ssim = defaultdict(list), defaultdict(list)
+    psnr, ssim, per_image = defaultdict(list), defaultdict(list), []
     start = time.time()
     with torch.inference_mode():
         for index, row in enumerate(records):
@@ -143,6 +147,9 @@ def main():
             output = run(image, row).clamp(0, 1).float().cpu().numpy()
             psnr[row["setting"]].append(calculate_psnr(output, gt, 0))
             ssim[row["setting"]].append(calculate_ssim(output, gt, 0))
+            # per-image records (same format as scripts/sev10d/evaluate_stage3.py) for paired comparisons
+            per_image.append({"id": row["id"], "group": row["setting"],
+                              "psnr": float(psnr[row["setting"]][-1]), "ssim": float(ssim[row["setting"]][-1])})
             if index % 200 == 0:
                 print(f"{index}/{len(records)} {row['setting']} psnr={psnr[row['setting']][-1]:.2f}", flush=True)
 
@@ -158,9 +165,9 @@ def main():
         "avg_psnr": float(np.mean([r["psnr"] for r in table])),
         "avg_ssim": float(np.mean([r["ssim"] for r in table])),
         "seconds_per_image": (time.time() - start) / max(len(records), 1),
-        **params, "per_setting": table,
+        **params, "per_setting": table, "per_image": per_image,
     }
-    out = Path(args.out_dir)
+    out = Path(remap(args.out_dir))   # SEV10D_REMAP; ckpt/test/image paths are remapped where they are read
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{args.tag}.json").write_text(json.dumps(summary, indent=2))
     with open(out / f"{args.tag}.csv", "w", newline="") as handle:

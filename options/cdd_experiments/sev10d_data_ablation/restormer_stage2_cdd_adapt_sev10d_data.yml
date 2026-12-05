@@ -1,0 +1,116 @@
+# DATA ABLATION of the previous (Plan B) Restormer pipeline -- Stage 2.
+# Identical to the run of options/cdd_experiments/portable/restormer_stage2_cdd_adapt_1gpu.yml
+# (SeverityRestormer_Stage2_CDDAdapt_1gpu: same model class, encoder-only training, losses, LRs, 50k cosine,
+# 4 CDD + 4 replay per micro-batch x 2, seed) EXCEPT the data:
+#   replay: Sev10D Stream B (exact severities, 10 types) instead of the 4-type LSDIR synthetic set
+#   CDD-11: the same train/val manifests, read with 10-type labels: low/haze/rain/snow known, the other 6 masked
+#   sampler stream_mixed {cdd11: 4, B: 4} (the old sampler requires replay data with exactly the 11 CDD settings)
+# POST_CACHE=1 then caches the Plan B conditions (10 x 4 logits per image) with the old cache script.
+name: SeverityRestormer_Stage2_CDDAdapt_Sev10DData_1gpu
+model_type: SeverityExtractorAdaptationModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+find_unused_parameters: true
+cache_out: /scratch/p26cs0003/krish/sevdcpt/severity_full_restormer_sev10d_data
+legacy_cache: {backbone: restormer, num_types: 10}   # train.sh POST_CACHE: scripts/cache_severity_full_conditions.py
+
+datasets:
+  train_synthetic:
+    name: sev10d_streamB_replay
+    type: Sev10DDataset
+    stream: B
+    phase: train
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/data/manifests/train.jsonl
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  train_cdd:
+    name: cdd11_type_adaptation
+    type: Sev10DDataset
+    stream: cdd11
+    phase: train
+    manifest: /scratch/p26cs0003/krish/stage0_official_r4_improved/manifests/train.jsonl
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  val_synthetic:
+    name: sev10d_streamB_val
+    type: Sev10DDataset
+    stream: B
+    phase: val
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/data/manifests/val.jsonl
+  val_cdd:
+    name: cdd11_type_val
+    type: Sev10DDataset
+    stream: cdd11
+    phase: val
+    manifest: /scratch/p26cs0003/krish/stage0_official_r4_improved/manifests/val.jsonl
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 8
+  batch_size_per_gpu: 8
+  dataset_enlarge_ratio: 1
+  sampler_type: stream_mixed
+  stream_per_batch: {cdd11: 4, B: 4}
+  pin_memory: true
+  persistent_workers: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: FeatureTapRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+network_extractor:
+  type: FeatureSeverityExtractor
+  feature_dims: [48, 96, 192]
+  middle_dim: 384
+  hidden_dim: 256
+  num_types: 10                   # was 4
+  num_bins: 4
+
+analysis_parameter_prefixes: [patch_embed, encoder_level1, down1_2, encoder_level2, down2_3, encoder_level3, down3_4, latent]
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/sevdcpt/experiments/SeverityRestormer_Stage2_CDDAdapt_Sev10DData_1gpu
+  pretrain_network_g: /scratch/p26cs0003/krish/sevdcpt/experiments/SeverityRestormer_Stage1_Sev10DData_1gpu/models/net_g_latest.pth
+  pretrain_network_extractor: /scratch/p26cs0003/krish/sevdcpt/experiments/SeverityRestormer_Stage1_Sev10DData_1gpu/models/net_extractor_latest.pth
+  param_key_g: params
+  param_key_extractor: params
+  strict_load_g: true
+  strict_load_extractor: true
+  resume_state: ~
+
+train:
+  accumulation_steps: 2
+  optim_g: {type: AdamW, lr: 3.0e-5, weight_decay: 0, betas: [0.9, 0.999]}
+  optim_extractor: {type: AdamW, lr: 1.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  scheduler: {type: CosineAnnealingRestartLR, periods: [50000], restart_weights: [1], eta_min: 1.0e-6}
+  total_iter: 50000
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+  identity_loss_weight: 1.0
+  replay_severity_loss_weight: 1.0
+  type_loss_weight: 1.0
+  presence_only_types: [8]        # mosaic: presence only
+val: {val_freq: 50000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 25000, use_tb_logger: true, wandb: {project: ~}}
+dist_params: {backend: nccl, port: 29632}
