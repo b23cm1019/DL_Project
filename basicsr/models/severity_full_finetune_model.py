@@ -21,7 +21,7 @@ from basicsr.utils import get_root_logger
 from basicsr.utils.registry import MODEL_REGISTRY
 
 _CONDITION_PREFIXES = ("calibrator", "null_logits", "gate_logit", "condition_projector",
-                       "middle_film", "decoder_film", "skip_film")
+                       "middle_film", "decoder_film", "skip_film", "map_film")
 _ENCODER_PREFIXES = ("intro", "encoders", "downs", "middle_blks")
 
 
@@ -121,7 +121,12 @@ class SeverityFullFinetuneModel(BaseModel):
         self.lq = data["lq"].to(self.device, non_blocking=True)
         self.gt = data["gt"].to(self.device, non_blocking=True)
         self.logits = data["logits"].to(self.device, non_blocking=True)
+        # S1 (SeverityMapConditionedPairedDataset): cached map logits; absent for Plan B / S0 (no-op)
+        self.map_logits = data["map_logits"].to(self.device, non_blocking=True) if "map_logits" in data else None
         self.settings = data.get("setting")
+
+    def _map_kwargs(self):
+        return {} if self.map_logits is None else {"map_logits": self.map_logits}
 
     def optimize_parameters(self, current_iter, accumulation_index=0, accumulation_steps=1):
         if accumulation_index == 0:
@@ -137,7 +142,7 @@ class SeverityFullFinetuneModel(BaseModel):
                 keep = (torch.rand(self.lq.shape[0], device=self.device) >= rate).float()
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_bf16):
                 self.output, condition = self.net_g(
-                    self.lq, self.logits, condition_keep=keep, return_condition=True
+                    self.lq, self.logits, condition_keep=keep, return_condition=True, **self._map_kwargs()
                 )
             if self.amp_bf16:
                 self.output = self.output.float()
@@ -194,7 +199,7 @@ class SeverityFullFinetuneModel(BaseModel):
         with torch.inference_mode():
             for data in dataloader:
                 self.feed_data(data)
-                output = net(self.lq, self.logits).clamp(0, 1).float().cpu().numpy()
+                output = net(self.lq, self.logits, **self._map_kwargs()).clamp(0, 1).float().cpu().numpy()
                 gt = self.gt.clamp(0, 1).float().cpu().numpy()
                 for i, setting in enumerate(self.settings):
                     psnr[setting].append(calculate_psnr(output[i:i + 1], gt[i:i + 1], 0))

@@ -80,7 +80,12 @@ def build(args, device):
     )
     if args.temperatures is not None and len(args.temperatures) != args.num_types:
         raise ValueError(f"--temperatures needs {args.num_types} values")
-    if args.backbone == "restormer":
+    if args.map and (args.backbone != "restormer" or not args.analysis_config):
+        raise ValueError("--map needs --backbone restormer and --analysis_config (a map head)")
+    if args.map:
+        from basicsr.archs.severity_conditioned_map_restormer_arch import SeverityConditionedMapRestormer
+        net = SeverityConditionedMapRestormer(**RESTORMER_ARGS, **full_kwargs)
+    elif args.backbone == "restormer":
         from basicsr.archs.severity_conditioned_full_restormer_arch import SeverityConditionedFullRestormer
         net = SeverityConditionedFullRestormer(**RESTORMER_ARGS, **full_kwargs)
     else:
@@ -88,7 +93,13 @@ def build(args, device):
     missing, unexpected = net.load_state_dict(load_state(args.ckpt, key), strict=False)
     if missing or unexpected:
         print(f"[WARN] missing={missing} unexpected={unexpected}")
-    analysis = AnalysisCopy(args.generator, args.extractor, backbone=args.backbone, num_types=args.num_types)
+    if args.analysis_config:
+        # Sev10D map-head analysis copy (S0 / S1 of the signal ablation): returns (map logits, image logits)
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "sev10d"))
+        from cache_conditions import AnalysisCopy as MapAnalysisCopy
+        analysis = MapAnalysisCopy(args.analysis_config, args.generator, args.extractor)
+    else:
+        analysis = AnalysisCopy(args.generator, args.extractor, backbone=args.backbone, num_types=args.num_types)
     net, analysis = net.to(device).eval(), analysis.to(device)
     shuffled = {}
     if args.shuffle_condition:
@@ -103,8 +114,12 @@ def build(args, device):
         source = image
         if args.shuffle_condition:
             source = read_rgb_tensor(shuffled[row["id"]])[None].to(device)
-        logits = analysis(source)
-        return net(image, logits)
+        if not args.analysis_config:
+            return net(image, analysis(source))
+        map_logits, logits = analysis(source)
+        if args.map:
+            return net(image, logits[None], map_logits=map_logits[None])
+        return net(image, logits[None])
     return run, {"restorer_M": count(net), "analysis_M": count(analysis)}
 
 
@@ -128,6 +143,12 @@ def main():
     parser.add_argument("--temperatures", type=float, nargs="+", default=None, help="one per type")
     parser.add_argument("--num_types", type=int, default=4,
                         help="--mode full: 10 for the Sev10D-data ablation of Plan B (extractor + condition rows)")
+    parser.add_argument("--analysis_config", default=None,
+                        help="--mode full: Sev10D Stage 2 YAML of a MAP head (e.g. options/sev10d/"
+                             "stage2_cdd_restormer_enctap.yml); with --generator/--extractor of that Stage 2 "
+                             "(signal ablation S0 / S1)")
+    parser.add_argument("--map", action="store_true",
+                        help="S1: SeverityConditionedMapRestormer, conditioned on the image logits + the map")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -161,7 +182,8 @@ def main():
                           "n": len(psnr[setting])})
     summary = {
         "tag": args.tag, "mode": args.mode, "ckpt": args.ckpt, "flags": {
-            k: getattr(args, k) for k in ("shuffle_condition", "no_calibrator", "no_gate", "constant_condition", "temperatures")},
+            k: getattr(args, k) for k in ("shuffle_condition", "no_calibrator", "no_gate", "constant_condition",
+                                          "temperatures", "num_types", "analysis_config", "map")},
         "avg_psnr": float(np.mean([r["psnr"] for r in table])),
         "avg_ssim": float(np.mean([r["ssim"] for r in table])),
         "seconds_per_image": (time.time() - start) / max(len(records), 1),

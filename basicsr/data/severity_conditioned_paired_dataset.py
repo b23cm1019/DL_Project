@@ -5,8 +5,10 @@ is also what the analysis copy produces at test time, so train and test
 conditions match.
 """
 import json
+import zlib
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils import data
 
@@ -41,6 +43,51 @@ class SeverityConditionedPairedDataset(data.Dataset):
             "lq": torch.from_numpy(lq.transpose(2, 0, 1).copy()).float(),
             "gt": torch.from_numpy(gt.transpose(2, 0, 1).copy()).float(),
             "logits": torch.tensor(record["logits"], dtype=torch.float32),
+            "setting": record["setting"],
+            "lq_path": record["lq_path"],
+        }
+
+
+@DATASET_REGISTRY.register()
+class SeverityMapConditionedPairedDataset(SeverityConditionedPairedDataset):
+    """S1 of the Plan B signal ablation: CDD-11 pairs + cached image logits + cached full-image MAP logits.
+
+    Manifest rows from scripts/sev10d/cache_logits.py: {..., logits: [T][K], map: [pack, offset, nbytes],
+    map_shape: [T, K, h, w]} (fp16, zlib). Train: the same crop draws as paired_random_crop (so S0/S1/D0 see the
+    same crop distribution); the map is sampled at the crop's exact cell offset (map cell (i, j) covers pixels
+    [8i, 8i+8) x [8j, 8j+8)) and gets the same flips / rotation as the image. Val: full image + full map.
+    """
+
+    def __init__(self, opt):
+        super().__init__(opt)
+        if "map" not in self.records[0]:
+            raise ValueError("Manifest lacks cached maps; run scripts/sev10d/cache_logits.py")
+        from sev10d.pack import PackReader
+        self.reader = PackReader()
+
+    def _map(self, record):
+        t, k, h, w = record["map_shape"]
+        raw = zlib.decompress(self.reader.read_bytes(*record["map"]))
+        return np.frombuffer(raw, np.float16).reshape(t * k, h, w).astype(np.float32)
+
+    def __getitem__(self, index):
+        from basicsr.data.sev10d_dataset import MAP_CELL, augment_chw, random_crop_with_coords, shift_crop
+        record = self.records[index]
+        lq, gt = _read_rgb(record["lq_path"]), _read_rgb(record["gt_path"])
+        cell_map = self._map(record)
+        if self.phase == "train":
+            gt, lq, top, left = random_crop_with_coords(gt, lq, self.gt_size)
+            cells = self.gt_size // MAP_CELL
+            cell_map = shift_crop(cell_map, top / MAP_CELL, left / MAP_CELL, cells, cells)
+            (gt, lq), status = augment([gt, lq], self.opt.get("use_hflip", True), self.opt.get("use_rot", True),
+                                       return_status=True)
+            cell_map = augment_chw(cell_map, status)
+        t, k = record["map_shape"][:2]
+        return {
+            "lq": torch.from_numpy(np.ascontiguousarray(lq.transpose(2, 0, 1))).float(),
+            "gt": torch.from_numpy(np.ascontiguousarray(gt.transpose(2, 0, 1))).float(),
+            "logits": torch.tensor(record["logits"], dtype=torch.float32),
+            "map_logits": torch.from_numpy(np.ascontiguousarray(cell_map)).view(t, k, *cell_map.shape[-2:]),
             "setting": record["setting"],
             "lq_path": record["lq_path"],
         }
