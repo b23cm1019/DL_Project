@@ -36,16 +36,25 @@ class SeverityConditionedPairedDataset(data.Dataset):
     def __getitem__(self, index):
         record = self.records[index]
         lq, gt = _read_rgb(record["lq_path"]), _read_rgb(record["gt_path"])
+        # Arm P1 (image_stats: true): per-channel mean / std of the FULL degraded image, taken before the crop
+        # (flips / rotations do not change them); same as image_colour_stats() of the whole image at test time.
+        stats = None
+        if self.opt.get("image_stats", False):
+            flat = lq.reshape(-1, lq.shape[-1]).astype(np.float64)
+            stats = torch.tensor(np.concatenate([flat.mean(0), flat.std(0)]), dtype=torch.float32)
         if self.phase == "train":
             gt, lq = paired_random_crop(gt, lq, self.gt_size, 1, record["lq_path"])
             gt, lq = augment([gt, lq], self.opt.get("use_hflip", True), self.opt.get("use_rot", True))
-        return {
+        sample = {
             "lq": torch.from_numpy(lq.transpose(2, 0, 1).copy()).float(),
             "gt": torch.from_numpy(gt.transpose(2, 0, 1).copy()).float(),
             "logits": torch.tensor(record["logits"], dtype=torch.float32),
             "setting": record["setting"],
             "lq_path": record["lq_path"],
         }
+        if stats is not None:
+            sample["image_stats"] = stats
+        return sample
 
 
 @DATASET_REGISTRY.register()

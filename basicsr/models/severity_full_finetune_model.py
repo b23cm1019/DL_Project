@@ -21,7 +21,7 @@ from basicsr.utils import get_root_logger
 from basicsr.utils.registry import MODEL_REGISTRY
 
 _CONDITION_PREFIXES = ("calibrator", "null_logits", "gate_logit", "condition_projector",
-                       "middle_film", "decoder_film", "skip_film", "map_film")
+                       "middle_film", "decoder_film", "skip_film", "map_film", "colour_head")
 _ENCODER_PREFIXES = ("intro", "encoders", "downs", "middle_blks")
 
 
@@ -123,10 +123,18 @@ class SeverityFullFinetuneModel(BaseModel):
         self.logits = data["logits"].to(self.device, non_blocking=True)
         # S1 (SeverityMapConditionedPairedDataset): cached map logits; absent for Plan B / S0 (no-op)
         self.map_logits = data["map_logits"].to(self.device, non_blocking=True) if "map_logits" in data else None
+        # P1 (dataset image_stats: true): full-image colour statistics; absent otherwise (no-op)
+        self.image_stats = data["image_stats"].to(self.device, non_blocking=True) if "image_stats" in data else None
         self.settings = data.get("setting")
 
     def _map_kwargs(self):
-        return {} if self.map_logits is None else {"map_logits": self.map_logits}
+        """Optional extra network inputs: S1's map logits, P1's full-image colour statistics."""
+        extra = {}
+        if self.map_logits is not None:
+            extra["map_logits"] = self.map_logits
+        if self.image_stats is not None:
+            extra["image_stats"] = self.image_stats
+        return extra
 
     def optimize_parameters(self, current_iter, accumulation_index=0, accumulation_steps=1):
         if accumulation_index == 0:
