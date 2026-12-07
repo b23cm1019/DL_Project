@@ -140,6 +140,25 @@ def build(args, device):
 
     if args.tile and args.map:
         raise ValueError("--tile is not supported with --map")
+    if args.map_mode != "full":
+        if not args.map:
+            raise ValueError("--map_mode needs --map")
+        if args.map_mode in ("flat", "shuffle"):
+            # the per-cell embedding E [B, A, h, w] (after calibrator/projector/gate), before the map FiLM convs:
+            #   flat    -> every cell gets the mean over the image's cells (same global content, no layout)
+            #   shuffle -> cells permuted with a fixed seed (same cell values, wrong layout)
+            map_condition = net._map_condition
+
+            def edited_map_condition(map_logits, condition_keep=None):
+                e_map = map_condition(map_logits, condition_keep)
+                if e_map is None:
+                    return None
+                b, a, h, w = e_map.shape
+                if args.map_mode == "flat":
+                    return e_map.mean((2, 3), keepdim=True).expand(b, a, h, w).contiguous()
+                order = torch.randperm(h * w, generator=torch.Generator().manual_seed(0)).to(e_map.device)
+                return e_map.flatten(2)[:, :, order].view(b, a, h, w)
+            net._map_condition = edited_map_condition
 
     def run(image, row):
         source = image
@@ -149,7 +168,7 @@ def build(args, device):
         if args.analysis_config:
             map_logits, logits = analysis(source)
             logits = logits[None]
-            if args.map:
+            if args.map and args.map_mode != "none":   # none: map path off, global FiLM only
                 extra = {"map_logits": map_logits[None]}
         else:
             logits = analysis(source)
@@ -190,6 +209,9 @@ def main():
                              "(signal ablation S0 / S1)")
     parser.add_argument("--map", action="store_true",
                         help="S1: SeverityConditionedMapRestormer, conditioned on the image logits + the map")
+    parser.add_argument("--map_mode", default="full", choices=["full", "flat", "shuffle", "none"],
+                        help="--map only, diagnostic: flat = map embedding averaged over cells; shuffle = cells "
+                             "permuted (fixed seed); none = map path off (global FiLM only)")
     parser.add_argument("--colour_head", action="store_true",
                         help="arm P1: SeverityConditionedPRestormer with the output colour head")
     parser.add_argument("--scale_matched", action="store_true",
@@ -232,7 +254,7 @@ def main():
     summary = {
         "tag": args.tag, "mode": args.mode, "ckpt": args.ckpt, "flags": {
             k: getattr(args, k) for k in ("shuffle_condition", "no_calibrator", "no_gate", "constant_condition",
-                                          "temperatures", "num_types", "analysis_config", "map", "colour_head", "scale_matched",
+                                          "temperatures", "num_types", "analysis_config", "map", "map_mode", "colour_head", "scale_matched",
                                           "tile", "tile_overlap")},
         "avg_psnr": float(np.mean([r["psnr"] for r in table])),
         "avg_ssim": float(np.mean([r["ssim"] for r in table])),
