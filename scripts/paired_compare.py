@@ -5,10 +5,18 @@ Prints A - B: overall mean difference with a bootstrap 95% CI, and the same per 
 so a setting whose CI excludes 0 is a real gain/loss, not noise."""
 import json, sys, random, os
 from collections import defaultdict
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sev10d.pack import remap  # noqa: E402
+
+
+def remap(path):
+    """SEV10D_REMAP="old=new[;old2=new2]" (same rules as sev10d.pack.remap; no cv2 / torch needed here)."""
+    text = str(path)
+    for item in os.environ.get("SEV10D_REMAP", "").replace(",", ";").split(";"):
+        if "=" in item:
+            old, new = (x.strip().rstrip("/") for x in item.split("=", 1))
+            if old and (text == old or text.startswith(old + "/")):
+                return new + text[len(old):]
+    return text
 
 DIRS = [remap(d) for d in ("/scratch/p26cs0003/krish/sev10d_v1/eval", "/scratch/p26cs0003/krish/sevdcpt/eval")]
 SETTINGS = ["low", "haze", "rain", "snow", "low_haze", "low_rain", "low_snow", "haze_rain", "haze_snow",

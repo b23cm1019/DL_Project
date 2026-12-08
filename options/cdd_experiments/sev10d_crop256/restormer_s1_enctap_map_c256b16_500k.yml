@@ -1,0 +1,96 @@
+# CROP ARM V1: S1 (EncTap map, per-pixel FiLM) trained with LARGER CROPS. Text copy of
+# sev10d_signal_ablation/restormer_s1_enctap_map_500k.yml with ONLY:
+#   * datasets.train.gt_size 256 (S1: 128) and dataloader batch_size_per_gpu 16 (S1: 32). Restormer's own progressive
+#     recipe uses batch 16 at 256. The cached full-image map is sampled at the crop's cell offset, as in S1, so the
+#     logits cache is reused unchanged. Out of memory at 16: batch_size_per_gpu 8 + accumulation_steps 2.
+#   * name / experiments_root / port
+# Everything else is S1: EncTap Stage 2 init, same cache, SeverityConditionedMapRestormer, calibrator / gate / null /
+# KL 0.01, AdamW 3e-4, 750k cosine stopped at 500k, EMA 0.999, grad clip 0.01, bf16 + fused LN + compile, seed 0,
+# carved-train monitor split. ~2x S1's compute per update (~0.7 s on a 96 GB Blackwell -> 500k ~4 days).
+# V1 - S1 = larger training crop (256 vs 128; batch 16 vs 32). Compare paired at matched checkpoints (100k, 500k).
+name: SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_500k
+model_type: SeverityFullFinetuneModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+find_unused_parameters: false
+
+datasets:
+  train:
+    name: cdd11_full_train
+    type: SeverityMapConditionedPairedDataset
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/stage3_cdd11_restormer_enctap_logits/manifests/train_full.jsonl
+    gt_size: 256                       # was 128 (S1); map window = 32 x 32 cells of the cached full map
+    use_hflip: true
+    use_rot: true
+  val:
+    name: cdd11_monitor_train_split
+    type: SeverityMapConditionedPairedDataset
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/stage3_cdd11_restormer_enctap_logits/manifests/monitor.jsonl
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 8
+  batch_size_per_gpu: 16               # was 32 (S1); 16 x 256^2 = 2x S1's pixels per update
+  dataset_enlarge_ratio: 1
+  pin_memory: true
+  persistent_workers: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: SeverityConditionedMapRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+  num_types: 10
+  num_bins: 4
+  adapter_dim: 128
+  condition_mode: full
+  use_gate: true
+  use_calibrator: true
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/sevdcpt/experiments/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_500k
+  # EncTap Stage 2 (FeatureTapRestormer): identical parameter names; the condition modules start as identity.
+  pretrain_network_g: /scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap/models/net_g_latest.pth
+  param_key_g: params
+  strict_load_g: false
+  resume_state: null
+
+grad_clip: 0.01
+train:
+  accumulation_steps: 1
+  amp: bf16
+  fused_layernorm: true
+  compile: true             # set false if compilation fails; the rest still applies
+  ema_decay: 0.999
+  encoder_prefixes: [patch_embed, encoder_level1, down1_2, encoder_level2, down2_3, encoder_level3, down3_4, latent]
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  condition_lr_mult: 1.0
+  encoder_lr_mult: 1.0
+  scheduler: {type: CosineAnnealingRestartLR, periods: [750000], restart_weights: [1], eta_min: 1.0e-6}
+  total_iter: 500000
+  warmup_iter: -1
+  fft_loss_weight: 0.0
+  kl_loss_weight: 0.01
+  condition_dropout: 0.0
+  condition_dropout_warmup: 0
+val: {val_freq: 25000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 25000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29675}
