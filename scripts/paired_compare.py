@@ -46,7 +46,7 @@ g = defaultdict(list)
 for i in ids:
     g[pa[i]["group"]].append(pa[i]["psnr"] - pb[i]["psnr"])
 print(f"  {'setting':15s} {'A':>6s}    {'B':>6s}  {'A-B':>6s}  {'95% CI':>16s}  wins  SSIM A-B")
-for k in SETTINGS:
+for k in [k for k in a["per_setting"] if g.get(k)]:   # CDD-11 settings, or any groups (e.g. composites)
     v = g[k]
     lo, hi = ci(v, rng)
     sig = "*" if lo > 0 or hi < 0 else " "

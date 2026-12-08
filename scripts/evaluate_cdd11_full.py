@@ -43,8 +43,20 @@ def pad16(image):
     return (F.pad(image, (0, pw, 0, ph), mode="reflect") if ph or pw else image), h, w
 
 
-def tiled(fn, image, tile, overlap, batch=8):
-    """Run fn on overlapping tile x tile windows (last window flush with the border) and average overlaps.
+def _ramp(n, overlap, device):
+    """1-D tile weight: cosine ramp (0 -> 1) over `overlap` px at both ends, 1 inside; never exactly 0."""
+    w = torch.ones(n, device=device)
+    r = min(overlap, n // 2)
+    if r > 0:
+        up = 0.5 - 0.5 * torch.cos(torch.pi * (torch.arange(r, device=device) + 0.5) / r)
+        w[:r], w[n - r:] = up, up.flip(0)
+    return w
+
+
+def tiled(fn, image, tile, overlap, batch=8, blend="mean"):
+    """Run fn on overlapping tile x tile windows (last window flush with the border) and merge the overlaps:
+    blend=mean  plain average (weight 1 per tile; a tile's contribution starts abruptly -> faint seams possible)
+    blend=hann  cosine-ramped weights over the overlap (seam-free: each tile fades out where the next fades in)
     Crop-size diagnostic: the restorer then sees inputs closer to its 128-px training crops."""
     _, _, h, w = image.shape
     th, tw = min(tile, h), min(tile, w)
@@ -52,14 +64,53 @@ def tiled(fn, image, tile, overlap, batch=8):
     ys = sorted(set(list(range(0, h - th, stride)) + [h - th]))
     xs = sorted(set(list(range(0, w - tw, stride)) + [w - tw]))
     coords = [(y, x) for y in ys for x in xs]
+    if blend == "hann":
+        weight = (_ramp(th, overlap, image.device)[:, None] * _ramp(tw, overlap, image.device)[None])[None, None]
+    else:
+        weight = torch.ones(1, 1, th, tw, device=image.device)
     out, cnt = torch.zeros_like(image), torch.zeros_like(image[:, :1])
     for i in range(0, len(coords), batch):
         chunk = coords[i:i + batch]
         res = fn(torch.cat([image[..., y:y + th, x:x + tw] for y, x in chunk]))
         for k, (y, x) in enumerate(chunk):
-            out[..., y:y + th, x:x + tw] += res[k:k + 1]
-            cnt[..., y:y + th, x:x + tw] += 1
+            out[..., y:y + th, x:x + tw] += res[k:k + 1] * weight
+            cnt[..., y:y + th, x:x + tw] += weight
     return out / cnt
+
+
+BANDS = (("dc", 0.0, 0.0), ("low", 0.0, 1 / 32), ("mid", 1 / 32, 1 / 8), ("high", 1 / 8, 1.0))
+
+
+def error_bands(output, gt):
+    """Where is the error? output / gt [1, 3, H, W] in [0, 1] (output already clamped). Returns per-image MSE split
+    by spatial frequency of the error (Parseval, so the bands sum to the MSE):
+      dc    per-channel mean offset (a global colour / brightness shift)
+      low   periods > 32 px (tone, haze veil, smooth shading)
+      mid   periods 8-32 px (structures, streak bands)
+      high  periods < 8 px (texture, edges, noise, thin streaks)
+    plus mse_after_affine: MSE left after the best per-image, per-channel affine colour fit of the output to the GT
+    (the most any global colour / tone correction could remove)."""
+    e = (output - gt)[0].double()
+    h, w = e.shape[-2:]
+    power = torch.fft.fft2(e, norm="ortho").abs() ** 2                       # sums to sum(e^2) per channel
+    r = torch.sqrt(torch.fft.fftfreq(h, device=e.device, dtype=torch.float64)[:, None] ** 2
+                   + torch.fft.fftfreq(w, device=e.device, dtype=torch.float64)[None] ** 2)
+    n = e.numel()
+    rec = {"mse": float((e * e).sum() / n)}
+    for name, lo, hi in BANDS:
+        mask = (r == 0) if name == "dc" else (r > lo) & (r < hi) if name == "low" else (r >= lo) & (r < hi) \
+            if name == "mid" else r >= lo
+        rec[f"mse_{name}"] = float(power[:, mask].sum() / n)
+    o, g = output[0].double().reshape(3, -1), gt[0].double().reshape(3, -1)
+    om, gm = o.mean(1, keepdim=True), g.mean(1, keepdim=True)
+    a = ((o - om) * (g - gm)).sum(1, keepdim=True) / ((o - om) ** 2).sum(1, keepdim=True).clamp_min(1e-12)
+    rec["mse_after_affine"] = float(((a * (o - om) + gm - g) ** 2).mean())
+    return rec
+
+
+def manifest_records(path):
+    """Evaluation on any paired set: jsonl rows {id, setting (= group), lq_path, gt_path}."""
+    return [json.loads(line) for line in open(remap(path)) if line.strip()]
 
 
 def count(module):
@@ -178,7 +229,7 @@ def build(args, device):
         if args.tile:   # restorer on tiles; the condition is still the FULL image's (as in training)
             return tiled(lambda x: net(x, logits.expand(x.shape[0], *logits.shape[1:]),
                                        **{k: v.expand(x.shape[0], *v.shape[1:]) for k, v in extra.items()}),
-                         image, args.tile, args.tile_overlap, args.tile_batch)
+                         image, args.tile, args.tile_overlap, args.tile_batch, args.tile_blend)
         return net(image, logits, **extra)
     return run, {"restorer_M": count(net), "analysis_M": count(analysis)}
 
@@ -220,11 +271,19 @@ def main():
                         help="--mode full: restore in overlapping tile x tile windows (0 = whole image)")
     parser.add_argument("--tile_overlap", type=int, default=32)
     parser.add_argument("--tile_batch", type=int, default=8)
+    parser.add_argument("--tile_blend", default="mean", choices=["mean", "hann"],
+                        help="how overlapping tiles are merged (hann = cosine-ramped, seam-free)")
+    parser.add_argument("--error_bands", action="store_true",
+                        help="also split each image's MSE into dc / low / mid / high spatial-frequency bands and "
+                             "the part a per-image affine colour fit removes (per_image + summary 'error_bands')")
+    parser.add_argument("--manifest", default=None,
+                        help="evaluate the rows of this jsonl {id, setting, lq_path, gt_path} instead of the "
+                             "CDD-11 test folders (e.g. the same-scene composite test set)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     run, params = build(args, device)
-    records = cdd11_test_records(args.test_root)
+    records = manifest_records(args.manifest) if args.manifest else cdd11_test_records(args.test_root)
     if args.limit_per_setting:
         seen = defaultdict(int)
         records = [r for r in records if (seen.__setitem__(r["setting"], seen[r["setting"]] + 1)
@@ -235,18 +294,23 @@ def main():
     with torch.inference_mode():
         for index, row in enumerate(records):
             image = read_rgb_tensor(row["lq_path"])[None].to(device)
-            gt = read_rgb_tensor(row["gt_path"])[None].numpy()
-            output = run(image, row).clamp(0, 1).float().cpu().numpy()
+            gt_t = read_rgb_tensor(row["gt_path"])[None]
+            out_t = run(image, row).clamp(0, 1).float()
+            output, gt = out_t.cpu().numpy(), gt_t.numpy()
             psnr[row["setting"]].append(calculate_psnr(output, gt, 0))
             ssim[row["setting"]].append(calculate_ssim(output, gt, 0))
             # per-image records (same format as scripts/sev10d/evaluate_stage3.py) for paired comparisons
             per_image.append({"id": row["id"], "group": row["setting"],
                               "psnr": float(psnr[row["setting"]][-1]), "ssim": float(ssim[row["setting"]][-1])})
+            if args.error_bands:
+                # on the uint8-rounded output, as PSNR is measured
+                per_image[-1].update(error_bands(torch.round(out_t * 255) / 255, gt_t.to(device)))
             if index % 200 == 0:
                 print(f"{index}/{len(records)} {row['setting']} psnr={psnr[row['setting']][-1]:.2f}", flush=True)
 
     table = []
-    for setting in CDD11_SETTINGS:
+    groups = list(CDD11_SETTINGS) + [g for g in dict.fromkeys(r["setting"] for r in records) if g not in CDD11_SETTINGS]
+    for setting in groups:
         if psnr[setting]:
             table.append({"setting": setting, "label": TRIPLES.get(setting, setting),
                           "psnr": float(np.mean(psnr[setting])), "ssim": float(np.mean(ssim[setting])),
@@ -255,12 +319,23 @@ def main():
         "tag": args.tag, "mode": args.mode, "ckpt": args.ckpt, "flags": {
             k: getattr(args, k) for k in ("shuffle_condition", "no_calibrator", "no_gate", "constant_condition",
                                           "temperatures", "num_types", "analysis_config", "map", "map_mode", "colour_head", "scale_matched",
-                                          "tile", "tile_overlap")},
+                                          "tile", "tile_overlap", "tile_blend", "manifest")},
         "avg_psnr": float(np.mean([r["psnr"] for r in table])),
         "avg_ssim": float(np.mean([r["ssim"] for r in table])),
         "seconds_per_image": (time.time() - start) / max(len(records), 1),
         **params, "per_setting": table, "per_image": per_image,
     }
+    if args.error_bands:
+        # energy-weighted shares per group: sum of band MSE / sum of MSE over the group's images
+        bands = {}
+        for setting in [r["setting"] for r in table] + ["ALL"]:
+            rows = [r for r in per_image if setting in ("ALL", r["group"])]
+            total = sum(r["mse"] for r in rows)
+            bands[setting] = {**{f"share_{b}": sum(r[f"mse_{b}"] for r in rows) / total for b, _, _ in BANDS},
+                              "share_affine_fixable": sum(r["mse"] - r["mse_after_affine"] for r in rows) / total,
+                              "psnr_gain_if_affine_fixed": float(np.mean(
+                                  [10 * np.log10(r["mse"] / max(r["mse_after_affine"], 1e-12)) for r in rows]))}
+        summary["error_bands"] = bands
     out = Path(remap(args.out_dir))   # SEV10D_REMAP; ckpt/test/image paths are remapped where they are read
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{args.tag}.json").write_text(json.dumps(summary, indent=2))
@@ -271,7 +346,12 @@ def main():
     print(f"\n== {args.tag} ({args.mode}) ==")
     for r in table:
         print(f"{r['label']:>15s}  {r['psnr']:6.2f}  {r['ssim']:.4f}")
-    print(f"{'11-cat avg':>15s}  {summary['avg_psnr']:6.2f}  {summary['avg_ssim']:.4f}")
+    print(f"{'avg' if args.manifest else '11-cat avg':>15s}  {summary['avg_psnr']:6.2f}  {summary['avg_ssim']:.4f}")
+    if args.error_bands:
+        print(f"\n{'error share':>15s}  {'dc':>6s} {'low':>6s} {'mid':>6s} {'high':>6s}  affine-fixable  dB if fixed")
+        for g, b in summary["error_bands"].items():
+            print(f"{TRIPLES.get(g, g):>15s}  " + " ".join(f"{100 * b[f'share_{k}']:5.1f}%" for k, _, _ in BANDS)
+                  + f"  {100 * b['share_affine_fixable']:13.1f}%  {b['psnr_gain_if_affine_fixed']:+10.2f}")
     print(f"params: restorer {params['restorer_M']:.1f}M + analysis {params['analysis_M']:.1f}M")
     print(f"saved: {out / (args.tag + '.json')}")
 
