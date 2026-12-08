@@ -56,6 +56,7 @@ def dcpt_online(kind, img, op):
 
 
 MAP_CELL = ops.MAP_CELL
+PRESENT_NO_BIN = 4      # dense target: type present in this cell, severity unknown (CDD-11 CutMix); presence-only
 
 
 def shift_crop(chw, top, left, out_h, out_w):
@@ -208,9 +209,55 @@ class Sev10DDataset(data.Dataset):
             if missing:
                 raise ValueError(f"{missing} records have no dense map in {opt['map_manifest']}")
         self.return_map = bool(opt.get("return_map", self.maps is not None))
+        # Same-scene CutMix for the CDD-11 stream (Stage 2 analyzer; off by default -> identical random draws).
+        self.cutmix_prob = float(opt.get("cutmix_prob", 0.0)) if self.phase == "train" else 0.0
+        self.cutmix_area = tuple(opt.get("cutmix_area", (0.15, 0.6)))
+        if self.cutmix_prob > 0:
+            if self.stream != "cdd11" or not self.return_map or self.gt_size % MAP_CELL:
+                raise ValueError("cutmix needs stream cdd11, return_map: true and gt_size divisible by 8")
+            self.by_scene = {}
+            for i, r in enumerate(self.records):
+                self.by_scene.setdefault(r["gt_path"], []).append(i)
+        self.last_cutmix = None
 
     def __len__(self):
         return len(self.records)
+
+    def _cutmix_cdd(self, r, gt, lq):
+        """CDD-11 same-scene CutMix with exact per-cell PRESENCE labels (severity unknown, as for all CDD-11).
+
+        Crops the base pair, pastes a box (cutmix_area of the crop, aspect 1/2-2, edges on the 8 px cells) of
+        ANOTHER setting of the same scene cropped at the same place; the clean image is shared, so GT is unchanged.
+        Returns (gt, lq, target [T, cells, cells], type_labels union) or None when no partner fits.
+        target: CDD-11 types -> 0 absent / PRESENT_NO_BIN present in that cell; other types -1 (unknown)."""
+        options = [i for i in self.by_scene[r["gt_path"]] if self.records[i]["setting"] != r["setting"]]
+        if not options:
+            return None
+        other = self.records[random.choice(options)]
+        lq_b = self.reader.read(other["lq_path"])
+        if lq_b.shape != gt.shape:
+            lq_b = cv2.resize(lq_b, (gt.shape[1], gt.shape[0]), interpolation=cv2.INTER_AREA)
+        gt, lq, top, left = random_crop_with_coords(gt, lq, self.gt_size)
+        lq_b = lq_b[top:top + self.gt_size, left:left + self.gt_size]
+        cells = self.gt_size // MAP_CELL
+        area = random.uniform(*self.cutmix_area)
+        aspect = np.exp(random.uniform(-np.log(2.0), np.log(2.0)))
+        bh = min(cells, max(1, round(cells * np.sqrt(area * aspect))))
+        bw = min(cells, max(1, round(cells * np.sqrt(area / aspect))))
+        y0, x0 = random.randint(0, cells - bh), random.randint(0, cells - bw)
+        lq = lq.copy()
+        lq[y0 * MAP_CELL:(y0 + bh) * MAP_CELL, x0 * MAP_CELL:(x0 + bw) * MAP_CELL] = \
+            lq_b[y0 * MAP_CELL:(y0 + bh) * MAP_CELL, x0 * MAP_CELL:(x0 + bw) * MAP_CELL]
+        bins_a, mask, _ = self._labels(r)
+        bins_b, _, _ = self._labels(other)
+        box = np.zeros((cells, cells), bool)
+        box[y0:y0 + bh, x0:x0 + bw] = True
+        target = np.full((len(TYPES), cells, cells), -1, np.int64)
+        for k in range(len(TYPES)):
+            if mask[k] > 0.5:
+                target[k] = np.where(box, bins_b[k] > 0, bins_a[k] > 0) * PRESENT_NO_BIN
+        self.last_cutmix = (other, y0, x0, bh, bw, top, left)
+        return gt, lq, target, np.maximum(bins_a, bins_b)
 
     def _labels(self, r):
         bins = np.zeros(len(TYPES), np.int64)
@@ -250,7 +297,17 @@ class Sev10DDataset(data.Dataset):
         if self.maps is not None:
             m = self.maps[r["plan_id"]]
             strength = read_cell_map(self.reader, (m["map_pack"], m["map_offset"], m["map_nbytes"]), m["map_shape"])
-        if self.phase == "train":
+        mixed = None
+        self.last_cutmix = None
+        if self.cutmix_prob > 0 and online is None and random.random() < self.cutmix_prob:
+            mixed = self._cutmix_cdd(r, gt, lq)
+        if mixed is not None:
+            gt, lq, target, mixed_bins = mixed
+            (gt, lq), status = augment([gt, lq], self.opt.get("use_hflip", True), self.opt.get("use_rot", True),
+                                       return_status=True)
+            target = augment_chw(target, status)
+            gt, lq = np.ascontiguousarray(gt), np.ascontiguousarray(lq)
+        elif self.phase == "train":
             if strength is not None:
                 gt, lq, top, left = random_crop_with_coords(gt, lq, self.gt_size)
                 cells = self.gt_size // MAP_CELL
@@ -265,17 +322,21 @@ class Sev10DDataset(data.Dataset):
         if online is not None:
             lq = dcpt_online(online, gt, r["online_op"])
         bins, mask, has_severity = self._labels(r)
+        if mixed is not None:
+            bins = mixed_bins                       # image level: a type is present if either region has it
         extra = {}
         if self.stream == "A":                      # DCPT baseline: flat 10-class label = degradation type
             # plain int, like ConcatDataset's default label, so mixed A/B batches collate
             extra["dataset_idx"] = INDEX[r["type"]]
         if self.return_map:
-            if strength is not None:
+            if mixed is not None:
+                extra["severity_map"] = torch.from_numpy(np.ascontiguousarray(target))
+            elif strength is not None:
                 extra["severity_map"] = torch.from_numpy(dense_bins(strength, bins, mask, self.edges))
             else:
                 h, w = -(-gt.shape[0] // MAP_CELL), -(-gt.shape[1] // MAP_CELL)
                 extra["severity_map"] = torch.full((len(TYPES), h, w), -1, dtype=torch.long)
-            extra["has_map"] = torch.tensor(strength is not None, dtype=torch.bool)
+            extra["has_map"] = torch.tensor(strength is not None or mixed is not None, dtype=torch.bool)
         return {
             **extra,
             "lq": torch.from_numpy(lq.transpose(2, 0, 1)).float().contiguous(),

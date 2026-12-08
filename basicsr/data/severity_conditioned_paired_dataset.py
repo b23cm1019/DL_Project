@@ -5,6 +5,8 @@ is also what the analysis copy produces at test time, so train and test
 conditions match.
 """
 import json
+import math
+import random
 import zlib
 from pathlib import Path
 
@@ -73,21 +75,96 @@ class SeverityMapConditionedPairedDataset(SeverityConditionedPairedDataset):
             raise ValueError("Manifest lacks cached maps; run scripts/sev10d/cache_logits.py")
         from sev10d.pack import PackReader
         self.reader = PackReader()
+        # V3 CutMix (train only; off by default, so V1 / V2 / S1 draw exactly the same random numbers as before)
+        self.cutmix_prob = float(opt.get("cutmix_prob", 0.0)) if self.phase == "train" else 0.0
+        self.cutmix_scene = opt.get("cutmix_scene", "same")
+        self.cutmix_area = tuple(opt.get("cutmix_area", (0.15, 0.6)))
+        if self.cutmix_scene not in ("same", "cross"):
+            raise ValueError(f"cutmix_scene must be 'same' or 'cross', got {self.cutmix_scene!r}")
+        if self.cutmix_prob > 0:
+            if self.gt_size % 8:
+                raise ValueError(f"cutmix needs gt_size divisible by the 8 px map cell, got {self.gt_size}")
+            self.by_scene = {}
+            for i, r in enumerate(self.records):
+                self.by_scene.setdefault(r["gt_path"], []).append(i)
+            if self.cutmix_scene == "same" and max(len(v) for v in self.by_scene.values()) < 2:
+                raise ValueError("cutmix_scene 'same' needs several settings per scene in the manifest")
 
     def _map(self, record):
         t, k, h, w = record["map_shape"]
         raw = zlib.decompress(self.reader.read_bytes(*record["map"]))
         return np.frombuffer(raw, np.float16).reshape(t * k, h, w).astype(np.float32)
 
+    def _cutmix(self, record, full_hw, lq, gt, cell_map, logits, top, left):
+        """Paste a cell-aligned box of a second CDD-11 image into the crop, with its cached map cells.
+
+        same:  another setting of the SAME scene, cropped at the same (top, left). Both share one clean image, so
+               the GT is unchanged and the box edge is a degradation edge, not a content edge.
+        cross: a random image of another scene, cropped at its own origin; its GT box is pasted too.
+        The box edges sit on multiples of 8 px of the crop, i.e. on the crop's map cells (shift_crop places crop cell
+        (k, l) at pixels [8k, 8k+8) x [8l, 8l+8) of the crop), so each cell's cached map comes from exactly one source.
+        Image-level logits: log of the area-weighted mixture of the two images' per-type bin probabilities.
+        """
+        from basicsr.data.sev10d_dataset import MAP_CELL, random_crop_with_coords, shift_crop
+        cells = self.gt_size // MAP_CELL
+        if self.cutmix_scene == "same":
+            options = [i for i in self.by_scene[record["gt_path"]] if self.records[i]["setting"] != record["setting"]]
+            if not options:
+                return lq, gt, cell_map, logits
+            other = self.records[random.choice(options)]
+            lq_b = _read_rgb(other["lq_path"])
+            if lq_b.shape[:2] != full_hw:
+                return lq, gt, cell_map, logits
+            lq_b = lq_b[top:top + self.gt_size, left:left + self.gt_size]
+            gt_b = None
+            map_b = shift_crop(self._map(other), top / MAP_CELL, left / MAP_CELL, cells, cells)
+        else:
+            while True:
+                other = self.records[random.randrange(len(self.records))]
+                if other["gt_path"] != record["gt_path"]:
+                    break
+            gt_b, lq_b, top_b, left_b = random_crop_with_coords(
+                _read_rgb(other["gt_path"]), _read_rgb(other["lq_path"]), self.gt_size)
+            map_b = shift_crop(self._map(other), top_b / MAP_CELL, left_b / MAP_CELL, cells, cells)
+        area = random.uniform(*self.cutmix_area)
+        aspect = math.exp(random.uniform(-math.log(2.0), math.log(2.0)))        # box h / w in [1/2, 2]
+        bh = min(cells, max(1, round(cells * math.sqrt(area * aspect))))
+        bw = min(cells, max(1, round(cells * math.sqrt(area / aspect))))
+        y0, x0 = random.randint(0, cells - bh), random.randint(0, cells - bw)
+        cy, cx = slice(y0, y0 + bh), slice(x0, x0 + bw)
+        py, px = slice(y0 * MAP_CELL, (y0 + bh) * MAP_CELL), slice(x0 * MAP_CELL, (x0 + bw) * MAP_CELL)
+        lq = lq.copy()
+        lq[py, px] = lq_b[py, px]
+        if gt_b is not None:
+            gt = gt.copy()
+            gt[py, px] = gt_b[py, px]
+        cell_map = cell_map.copy()
+        cell_map[:, cy, cx] = map_b[:, cy, cx]
+        frac = bh * bw / float(cells * cells)
+        self.last_cutmix = (other, y0, x0, bh, bw) + ((top, left) if gt_b is None else (top_b, left_b))
+
+        def probs(z):
+            z = np.asarray(z, np.float64)
+            e = np.exp(z - z.max(-1, keepdims=True))
+            return e / e.sum(-1, keepdims=True)
+
+        mixed = (1 - frac) * probs(logits) + frac * probs(other["logits"])
+        return lq, gt, cell_map, np.log(np.maximum(mixed, 1e-8)).astype(np.float32)
+
     def __getitem__(self, index):
         from basicsr.data.sev10d_dataset import MAP_CELL, augment_chw, random_crop_with_coords, shift_crop
         record = self.records[index]
         lq, gt = _read_rgb(record["lq_path"]), _read_rgb(record["gt_path"])
         cell_map = self._map(record)
+        logits = record["logits"]
+        self.last_cutmix = None                 # (partner record, y0, x0, bh, bw, top, left) for scripts/sev10d/check_cutmix.py
         if self.phase == "train":
+            full_hw = lq.shape[:2]
             gt, lq, top, left = random_crop_with_coords(gt, lq, self.gt_size)
             cells = self.gt_size // MAP_CELL
             cell_map = shift_crop(cell_map, top / MAP_CELL, left / MAP_CELL, cells, cells)
+            if self.cutmix_prob > 0 and random.random() < self.cutmix_prob:
+                lq, gt, cell_map, logits = self._cutmix(record, full_hw, lq, gt, cell_map, logits, top, left)
             (gt, lq), status = augment([gt, lq], self.opt.get("use_hflip", True), self.opt.get("use_rot", True),
                                        return_status=True)
             cell_map = augment_chw(cell_map, status)
@@ -95,7 +172,7 @@ class SeverityMapConditionedPairedDataset(SeverityConditionedPairedDataset):
         return {
             "lq": torch.from_numpy(np.ascontiguousarray(lq.transpose(2, 0, 1))).float(),
             "gt": torch.from_numpy(np.ascontiguousarray(gt.transpose(2, 0, 1))).float(),
-            "logits": torch.tensor(record["logits"], dtype=torch.float32),
+            "logits": torch.as_tensor(np.asarray(logits, np.float32)),
             "map_logits": torch.from_numpy(np.ascontiguousarray(cell_map)).view(t, k, *cell_map.shape[-2:]),
             "setting": record["setting"],
             "lq_path": record["lq_path"],

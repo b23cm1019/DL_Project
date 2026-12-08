@@ -108,6 +108,28 @@ def error_bands(output, gt):
     return rec
 
 
+def region_psnr(output, gt, row, min_pixels=1000):
+    """PSNR (uint8-rounded, as calculate_psnr) on the A side / B side / soft boundary of a composite's mask.
+    output, gt: [1, 3, H, W] in [0, 1]; row['mask_path']: uint8 mask, 255 = A. Rows without a mask give {}."""
+    if "mask_path" not in row:
+        return {}
+    import cv2
+    m = cv2.imread(remap(row["mask_path"]), cv2.IMREAD_GRAYSCALE).astype(np.float32) / 255.0
+    o = np.round(np.clip(output[0], 0, 1) * 255).astype(np.float64)
+    g = np.round(np.clip(gt[0], 0, 1) * 255).astype(np.float64)
+    sq = ((o - g) ** 2).mean(0)                                  # [H, W]
+    if sq.shape != m.shape:
+        raise ValueError(f"{row['id']}: mask {m.shape} != image {sq.shape}")
+    rec = {}
+    for name, sel in (("psnr_a", m >= 0.95), ("psnr_b", m <= 0.05), ("psnr_edge", (m > 0.05) & (m < 0.95))):
+        if sel.sum() < min_pixels:
+            rec[name] = None
+        else:
+            mse = sq[sel].mean()
+            rec[name] = float("inf") if mse == 0 else float(10 * np.log10(255.0 ** 2 / mse))
+    return rec
+
+
 def manifest_records(path):
     """Evaluation on any paired set: jsonl rows {id, setting (= group), lq_path, gt_path}."""
     return [json.loads(line) for line in open(remap(path)) if line.strip()]
@@ -276,6 +298,10 @@ def main():
     parser.add_argument("--error_bands", action="store_true",
                         help="also split each image's MSE into dc / low / mid / high spatial-frequency bands and "
                              "the part a per-image affine colour fit removes (per_image + summary 'error_bands')")
+    parser.add_argument("--regions", action="store_true",
+                        help="composite manifests (rows with mask_path, e.g. scripts/sev10d/cdd_composites.py): also "
+                             "PSNR on the A side (mask >= 0.95), the B side (mask <= 0.05) and the soft boundary "
+                             "between them (per_image psnr_a / psnr_b / psnr_edge; summary 'regions')")
     parser.add_argument("--manifest", default=None,
                         help="evaluate the rows of this jsonl {id, setting, lq_path, gt_path} instead of the "
                              "CDD-11 test folders (e.g. the same-scene composite test set)")
@@ -305,6 +331,8 @@ def main():
             if args.error_bands:
                 # on the uint8-rounded output, as PSNR is measured
                 per_image[-1].update(error_bands(torch.round(out_t * 255) / 255, gt_t.to(device)))
+            if args.regions:
+                per_image[-1].update(region_psnr(output, gt, row))
             if index % 200 == 0:
                 print(f"{index}/{len(records)} {row['setting']} psnr={psnr[row['setting']][-1]:.2f}", flush=True)
 
@@ -336,6 +364,13 @@ def main():
                               "psnr_gain_if_affine_fixed": float(np.mean(
                                   [10 * np.log10(r["mse"] / max(r["mse_after_affine"], 1e-12)) for r in rows]))}
         summary["error_bands"] = bands
+    if args.regions:
+        # mean of per-image region PSNRs per group (images whose region has < 1,000 pixels are skipped there)
+        summary["regions"] = {
+            g: {k: float(np.mean(v)) if v else None for k, v in
+                ((k, [r[k] for r in per_image if g in ("ALL", r["group"]) and r.get(k) is not None])
+                 for k in ("psnr_a", "psnr_b", "psnr_edge"))}
+            for g in [r["setting"] for r in table] + ["ALL"]}
     out = Path(remap(args.out_dir))   # SEV10D_REMAP; ckpt/test/image paths are remapped where they are read
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{args.tag}.json").write_text(json.dumps(summary, indent=2))
@@ -352,6 +387,11 @@ def main():
         for g, b in summary["error_bands"].items():
             print(f"{TRIPLES.get(g, g):>15s}  " + " ".join(f"{100 * b[f'share_{k}']:5.1f}%" for k, _, _ in BANDS)
                   + f"  {100 * b['share_affine_fixable']:13.1f}%  {b['psnr_gain_if_affine_fixed']:+10.2f}")
+    if args.regions:
+        print(f"\n{'region PSNR':>22s}  {'A side':>7s} {'B side':>7s} {'edge':>7s}")
+        for g, v in summary["regions"].items():
+            print(f"{g:>22s}  " + " ".join(f"{v[k]:7.2f}" if v[k] is not None else f"{'-':>7s}"
+                                          for k in ("psnr_a", "psnr_b", "psnr_edge")))
     print(f"params: restorer {params['restorer_M']:.1f}M + analysis {params['analysis_M']:.1f}M")
     print(f"saved: {out / (args.tag + '.json')}")
 

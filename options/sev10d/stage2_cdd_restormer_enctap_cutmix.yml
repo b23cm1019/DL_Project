@@ -1,0 +1,139 @@
+# STAGE 2 + SAME-SCENE CUTMIX (analyzer for V3 with the new analyzer). Text copy of stage2_cdd_restormer_enctap.yml
+# with ONLY: train_cdd cutmix_prob 0.5 / cutmix_area [0.15, 0.6], name / experiments_root / cache_out / port.
+# Same init (Stage 1 EncTap), same trainable set (encoder + latent + head; decoder frozen), same losses, 50k updates,
+# 8 x 2 = 16 per update (the original run used 8 x 2 on a Blackwell too), fp32.
+# Why: in Stream B a low-light image is low-light everywhere, rain and snow never share an image, and CDD-11 gets only
+# the weak top-k map loss, so the analyzer never sees a region WITH a type next to a region WITHOUT it (composites:
+# low-light localization AUC 0.51; rain suppressed next to snow). For half the CDD-11 crops a cell-aligned box of
+# another setting of the same scene is pasted in (Sev10DDataset._cutmix_cdd): each cell gets an exact presence label
+# (box = partner's types, rest = base's), severity unknown (target 4: presence BCE only, no ordinal term); the image
+# label is the union. GT is unchanged, so the identity pass is unaffected. Stream B replay is unchanged.
+# Go / no-go after training + cache: scripts/sev10d/cdd_composites.py check with these weights.
+# Sev10D Stage 2 (P3, CDD-11 protocol, RESTORMER arm, encoder tap). First exposure to CDD-11, TRAIN split only.
+# Every batch = 8 CDD-11 (image-level type labels for low/haze/rain/snow; other 6 types masked unknown;
+#                         weak top-k map loss) + 8 Stream B replay (image-level severity + dense maps).
+# With the ENCODER tap only the encoder + latent and the head adapt; the decoder stays frozen (as in the
+# earlier 4-type Stage 2), the identity loss still flows through it into the encoder. Its encoder + head
+# become the frozen analysis copy; its full backbone initialises every Stage 3 run.
+# One GPU: micro-batch 8 (4 CDD-11 + 4 replay) x accumulation 2 = 16 per update, fp32, as the earlier
+# Restormer Stage 2.
+name: Sev10D_Stage2_CDD_Restormer_EncTap_CutMix
+model_type: Sev10DAdaptModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+analysis_tap: encoder      # encoder levels 1/2/3 + latent (cheaper analysis copy)
+find_unused_parameters: false
+trainable_parameter_prefixes: [patch_embed, encoder_level1, down1_2, encoder_level2, down2_3, encoder_level3, down3_4, latent]   # frozen before the DDP wrap
+cache_out: /scratch/p26cs0003/krish/sev10d_v1/stage3_cdd11_restormer_enctap_cutmix   # Stage 3 conditions (POST_CACHE=1)
+
+datasets:
+  train_cdd:
+    name: cdd11_type_adaptation
+    type: Sev10DDataset
+    stream: cdd11
+    phase: train
+    manifest: /scratch/p26cs0003/krish/stage0_official_r4_improved/manifests/train.jsonl   # 946 train scenes
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+    return_map: true
+    cutmix_prob: 0.5                   # CutMix arm only: share of CDD-11 crops with a pasted same-scene box
+    cutmix_area: [0.15, 0.6]           # box area as a fraction of the 128 px crop (16 x 16 cells)
+  train_b:
+    name: sev10d_streamB_replay
+    type: Sev10DDataset
+    stream: B
+    phase: train
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/data/manifests/train.jsonl
+    map_manifest: /scratch/p26cs0003/krish/sev10d_v1/data/maps/train.jsonl
+    map_edges: /scratch/p26cs0003/krish/sev10d_v1/data/maps/map_edges.json
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  val_cdd:
+    name: cdd11_type_val            # 237 scenes carved from CDD-11 TRAIN (never the test set)
+    type: Sev10DDataset
+    stream: cdd11
+    phase: val
+    manifest: /scratch/p26cs0003/krish/stage0_official_r4_improved/manifests/val.jsonl
+  val_b:
+    name: sev10d_streamB_val
+    type: Sev10DDataset
+    stream: B
+    phase: val
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/data/manifests/val.jsonl
+    map_manifest: /scratch/p26cs0003/krish/sev10d_v1/data/maps/val.jsonl
+    map_edges: /scratch/p26cs0003/krish/sev10d_v1/data/maps/map_edges.json
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 12
+  batch_size_per_gpu: 8
+  dataset_enlarge_ratio: 1
+  sampler_type: stream_mixed
+  persistent_workers: true   # workers survive epoch boundaries (no respawn / prefetch refill)
+  stream_per_batch: {cdd11: 4, B: 4}
+  pin_memory: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: FeatureTapRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+network_extractor:
+  type: DecoderTapSeverityHead
+  feature_dims: [48, 96, 192, 384]   # encoder levels 1, 2, 3 + latent, fine -> coarse
+  map_level: last                    # the latent level is already H/8
+  width: 64
+  bottleneck_mult: 1.0
+  num_res_blocks: 2
+  last_stage: false
+  num_types: 10
+  num_bins: 4
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap_CutMix
+  pretrain_network_g: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_EncTap/models/net_g_latest.pth
+  pretrain_network_extractor: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_EncTap/models/net_extractor_latest.pth
+  param_key_g: params
+  param_key_extractor: params
+  strict_load_g: true
+  strict_load_extractor: true
+  resume_state: null
+
+train:
+  fused_layernorm: true      # speed only: one F.layer_norm kernel, same math as Restormer's LayerNorm
+  accumulation_steps: 2
+  optim_g: {type: AdamW, lr: 3.0e-5, weight_decay: 0, betas: [0.9, 0.999]}
+  optim_extractor: {type: AdamW, lr: 1.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  scheduler: {type: CosineAnnealingRestartLR, periods: [50000], restart_weights: [1], eta_min: 1.0e-6}
+  total_iter: 50000
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+  identity_loss_weight: 1.0
+  replay_severity_loss_weight: 1.0
+  type_loss_weight: 1.0
+  dense_loss_weight: 1.0
+  weak_map_loss_weight: 0.25
+  presence_only_types: [8]
+val: {val_freq: 10000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 10000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29753}

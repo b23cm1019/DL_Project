@@ -1,5 +1,6 @@
 """Paired per-image comparison of two full CDD-11 test evaluations (2,200 images).
-usage: python scripts/paired_compare.py <A> <B>   each a tag in sev10d_v1/eval or sevdcpt/eval, or a path to a .json
+usage: python scripts/paired_compare.py <A> <B> [metric]   each a tag in sev10d_v1/eval or sevdcpt/eval, or a .json path
+metric: psnr (default) or a per-image field such as psnr_a / psnr_b / psnr_edge (evaluate_cdd11_full.py --regions)
 (paths go through SEV10D_REMAP, so the same command works on the new server)
 Prints A - B: overall mean difference with a bootstrap 95% CI, and the same per setting (200 images each),
 so a setting whose CI excludes 0 is a real gain/loss, not noise."""
@@ -41,9 +42,21 @@ def ci(diffs, rng, n=2000):
 
 
 a, b = load(sys.argv[1]), load(sys.argv[2])
+METRIC = sys.argv[3] if len(sys.argv) > 3 else "psnr"
 pa, pb = ({r["id"]: r for r in d["per_image"]} for d in (a, b))
-ids = sorted(set(pa) & set(pb))
-diffs = [pa[i]["psnr"] - pb[i]["psnr"] for i in ids]
+ids = sorted(i for i in set(pa) & set(pb) if pa[i].get(METRIC) is not None and pb[i].get(METRIC) is not None)
+if not ids:
+    sys.exit(f"no images with per-image '{METRIC}' in both evaluations")
+if METRIC != "psnr":   # group means of this metric over the paired images
+    for d, p in ((a, pa), (b, pb)):
+        means = defaultdict(list)
+        for i in ids:
+            means[p[i]["group"]].append(p[i][METRIC])
+        d["avg_psnr"] = sum(p[i][METRIC] for i in ids) / len(ids)
+        d["per_setting"] = {k: {"psnr": sum(v) / len(v), "ssim": d["per_setting"].get(k, {}).get("ssim", 0.0)}
+                            for k, v in means.items()}
+    print(f"metric: {METRIC} (SSIM column is the whole-image SSIM)")
+diffs = [pa[i][METRIC] - pb[i][METRIC] for i in ids]
 rng = random.Random(0)
 lo, hi = ci(diffs, rng)
 m = sum(diffs) / len(diffs)
@@ -52,7 +65,7 @@ print(f"{sys.argv[1]} vs {sys.argv[2]} on {len(ids)} test images: mean {a['avg_p
       f"paired diff {m:+.3f} dB, 95% CI [{lo:+.3f}, {hi:+.3f}], {sys.argv[1]} better on {100*win:.1f}% of images")
 g = defaultdict(list)
 for i in ids:
-    g[pa[i]["group"]].append(pa[i]["psnr"] - pb[i]["psnr"])
+    g[pa[i]["group"]].append(pa[i][METRIC] - pb[i][METRIC])
 print(f"  {'setting':15s} {'A':>6s}    {'B':>6s}  {'A-B':>6s}  {'95% CI':>16s}  wins  SSIM A-B")
 for k in [k for k in a["per_setting"] if g.get(k)]:   # CDD-11 settings, or any groups (e.g. composites)
     v = g[k]

@@ -97,7 +97,7 @@ class _Sev10DAnalysis(_SeverityDCPTBase):
             labelled = target[:, t] >= 0
             bce = _balanced_bce(presence[:, t].clamp(1e-6, 1 - 1e-6), (target[:, t] > 0).float(), labelled)
             parts = [] if bce is None else [bce]
-            active = target[:, t] > 0
+            active = (target[:, t] > 0) & (target[:, t] <= 3)     # 4 = present, severity unknown (CDD-11 CutMix)
             if active.any() and t not in presence_only:
                 parts.append(_ordinal_cdf(logits[active, t], target[active, t]))
             if parts:
@@ -193,8 +193,9 @@ class _Sev10DAnalysis(_SeverityDCPTBase):
                     c["m_tp"] += (present_pred & present).sum().item()
                     c["m_fp"] += (present_pred & ~present & labelled).sum().item()
                     c["m_fn"] += (~present_pred & present).sum().item()
-                    c["m_ok"] += (bin_pred[present] == tgt[present]).sum().item()
-                    c["m_n"] += present.sum().item()
+                    binned = present & (tgt <= 3)                  # 4 = present, severity unknown
+                    c["m_ok"] += (bin_pred[binned] == tgt[binned]).sum().item()
+                    c["m_n"] += binned.sum().item()
 
         def f1(tp, fp, fn):
             precision, recall = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
