@@ -57,6 +57,107 @@ python scripts/paired_compare.py v2_c256b16_fft05_100k v1_c256b16_100k       # F
 `--error_bands` also prints how each model's error splits into dc / low / mid / high frequencies. Compare these
 with S1's error bands (`run_prelaunch_tests.sh bands`) to see which frequencies the crop and the FFT loss changed.
 
+## Cross-server consistency checks (V1 100k: same average, per-setting differences up to 0.17 dB)
+
+The V1 `net_g_100000.pth` evaluation gave 29.09 on the old cluster and 29.08 on the new server. Per setting the two
+differ by up to 0.17 dB, in both directions (haze_rain 30.55 vs 30.38, low_rain 26.19 vs 26.04).
+
+On the old cluster, numeric noise is about 1000 times smaller than that:
+- V1 re-evaluated on a Blackwell with torch 2.11 vs the full run on an A6000 with torch 2.1.2: per-image PSNR
+  differs by at most 0.0045 dB (mean 0.0008, 33 images).
+- Plan B 100k evaluated twice: setting means differ by 0.0002 dB at most.
+
+So an input probably differs on the new server. Run these checks there (with `SEV10D_REMAP` exported) and compare
+with the old-cluster values below. **Compare numbers only within one server until all of them match.**
+
+```bash
+EV=<eval folder of the new server>      # where v1_c256b16_100k.json and v2_c256b16_fft05_100k.json are
+V1=<the V1 net_g_100000.pth that was evaluated: see "ckpt" printed by check 2>
+E=/scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap/models
+R() { python -c "import sys; sys.path.insert(0, '.'); from sev10d.pack import remap; print(remap(sys.argv[1]))" "$1"; }
+# 1. weights and code
+md5sum "$V1" "$(R $E/net_g_latest.pth)" "$(R $E/net_extractor_latest.pth)" options/sev10d/stage2_cdd_restormer_enctap.yml \
+  scripts/evaluate_cdd11_full.py basicsr/archs/{restormer,feature_tap_restormer,severity_conditioned_full_restormer,severity_conditioned_map_restormer,decoder_tap_severity_head,severity_conditioned_full_nafnet,frozen_feature_conditioned_nafnet}_arch.py \
+  basicsr/utils/severity_full_analysis.py basicsr/metrics/psnr_ssim.py scripts/sev10d/cache_conditions.py
+# 2. evaluation flags and checkpoint of both JSONs
+python -c "import json,sys; [print(p, json.load(open(p))['ckpt'], json.load(open(p))['flags']) for p in sys.argv[1:]]" \
+  $EV/v1_c256b16_100k.json $EV/v2_c256b16_fft05_100k.json
+# 3. test set: per-setting counts and one md5 over all file contents
+python - <<'EOF'
+import hashlib, collections
+from basicsr.utils.severity_full_analysis import cdd11_test_records
+from sev10d.pack import remap
+rec = cdd11_test_records(); print(len(rec), dict(collections.Counter(r["setting"] for r in rec)))
+h = hashlib.md5()
+for p in sorted({r["lq_path"] for r in rec} | {r["gt_path"] for r in rec}):
+    h.update(p.split("/test/")[1].encode()); h.update(hashlib.md5(open(remap(p), "rb").read()).digest())
+print("test-set content md5:", h.hexdigest())
+EOF
+# 4. environment (on the GPU that ran the evaluation)
+python -c "import torch,numpy,cv2; print(torch.__version__, torch.version.cuda, torch.backends.cudnn.version(), torch.cuda.get_device_name(0), numpy.__version__, cv2.__version__, torch.backends.cudnn.allow_tf32)"
+git rev-parse --short HEAD; git status --short basicsr scripts options/sev10d
+# 5. analyzer fingerprint on 3 fixed test images (GPU), and live analyzer vs the cache V1/V2 trained with
+PYTHONPATH=$PWD:$PWD/scripts:$PWD/scripts/sev10d python - <<'EOF'
+import json, torch
+from basicsr.utils.severity_full_analysis import read_rgb_tensor
+from cache_conditions import AnalysisCopy
+from sev10d.pack import remap
+E = '/scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap/models'
+m = AnalysisCopy('options/sev10d/stage2_cdd_restormer_enctap.yml', E + '/net_g_latest.pth', E + '/net_extractor_latest.pth').cuda()
+cache = {json.loads(l)['id']: json.loads(l)['logits'] for l in open(remap(
+    '/scratch/p26cs0003/krish/sev10d_v1/stage3_cdd11_restormer_enctap_logits/manifests/test_full.jsonl'))}
+for i in ['test/haze_rain/00002.png', 'test/low_rain/00002.png', 'test/snow/00002.png']:
+    mp, lg = m(read_rgb_tensor('/scratch/p26cs0003/krish/datasets/CDD11/test/' + i.split('/', 1)[1])[None].cuda())
+    pres = (1 - lg.float().softmax(-1)[:, 0]).cpu()
+    print(i, [round(v, 4) for v in pres[:4].tolist()], round(mp.float().sum().item(), 1),
+          round((lg.float().cpu() - torch.tensor(cache[i])).abs().max().item(), 5))
+EOF
+# 6. per image, old-cluster V1 vs new-server V1: copy the old cluster's sevdcpt/eval/v1_c256b16_100k.json here as
+#    $EV/v1_c256b16_100k_oldcluster.json, then
+python scripts/paired_compare.py $EV/v1_c256b16_100k.json $EV/v1_c256b16_100k_oldcluster.json
+# 7. same-server repeatability: 3 images per setting, compared image by image with the full run
+python scripts/evaluate_cdd11_full.py --mode full --backbone restormer --num_types 10 \
+  --analysis_config options/sev10d/stage2_cdd_restormer_enctap.yml --generator $E/net_g_latest.pth \
+  --extractor $E/net_extractor_latest.pth --out_dir /tmp/xcheck --map --ckpt "$V1" --tag v1_100k_recheck --limit_per_setting 3
+python - <<EOF
+import json
+def load(p):
+    x = json.load(open(p))["per_image"]; return {r["id"]: r for r in x} if isinstance(x, list) else x
+A, B = load("$EV/v1_c256b16_100k.json"), load("/tmp/xcheck/v1_100k_recheck.json")
+d = [abs(A[k]["psnr"] - B[k]["psnr"]) for k in B]; print(len(d), round(max(d), 5), round(sum(d) / len(d), 5))
+EOF
+```
+
+Old-cluster values (2026-12-10):
+
+| Check | Old-cluster value |
+|---|---|
+| 1. V1 `net_g_100000.pth` | `65d2e2abe9570bfb860a671c1346fdcb` |
+| 1. Stage 2 EncTap `net_g_latest.pth` / `net_extractor_latest.pth` | `a230751a7839224f15ca952478d426af` / `913127c33daa033be64c7cb31af0829b` |
+| 1. `stage2_cdd_restormer_enctap.yml` | `5dcdf1f953449cc7b63ed3bf97a50e3f` |
+| 1. `evaluate_cdd11_full.py` | `4e479b577e3bea8f5644d62df22f5be6` |
+| 1. `restormer_arch.py` / `feature_tap_restormer_arch.py` | `beba599bee40f6e738d77feafd9af763` / `82694693066649fde903809ac3ae4ca0` |
+| 1. `severity_conditioned_full_restormer_arch.py` / `severity_conditioned_map_restormer_arch.py` | `106b41735c75cd28834d4eb67aba69f9` / `a7d77ebf911b7bc83a6adf03c433b422` |
+| 1. `decoder_tap_severity_head_arch.py` / `severity_conditioned_full_nafnet_arch.py` | `d27d7d71dd9423cafcff6193ca194daa` / `a9801089fedf7d72da3491f7f0ff4177` |
+| 1. `frozen_feature_conditioned_nafnet_arch.py` / `severity_full_analysis.py` | `8077aff11624ad9efe98a5acd00917df` / `d1f0ed6b5a7ac83232f7496ccb0e8b2f` |
+| 1. `psnr_ssim.py` / `cache_conditions.py` | `8eb67d04e4c424fb4a2e2e910a3458da` / `8247b54ff7f1dd1d6c7c32ce9e16f4aa` |
+| 2. flags | `analysis_config options/sev10d/stage2_cdd_restormer_enctap.yml`, `map True`, `map_mode full`, `tile 0`, all others off |
+| 3. test set | 2200 rows, 200 per setting; content md5 `6dd641c13dc97c36d1b92e64825e8b67` |
+| 4. environment | A6000: torch 2.1.2+cu118, cuDNN 8700, numpy 1.25.0, cv2 4.8.0, cuDNN TF32 on (Blackwell: torch 2.11.0+cu128) |
+| 5. presence low/haze/rain/snow, map sum, max live−cache | haze_rain/00002: [0.1487, 0.9998, 0.9981, 0.0001], −1176219.8, 0.00048 |
+|  | low_rain/00002: [0.9999, 0.0012, 1.0, 0.0], −1174076.2, 0.00043 |
+|  | snow/00002: [0.268, 0.0019, 0.0, 0.9999], −1513939.0, 0.00082 |
+| 6. per-image V1 difference between servers | should be about 0.00 dB with a CI around ±0.001 if everything matches |
+| 7. repeatability (33 images) | max 0.0045 dB, mean 0.0008 dB |
+
+Reading the result:
+- **Check 1 or 3 differs:** that input explains the gap. Re-evaluate V1 and V2 on the new server with the old-cluster
+  files.
+- **Check 5 differs** (presence values off by more than about 0.001, or live−cache above about 0.01): the new
+  server's analyzer or cache is not the one V1 trained with.
+- **Check 2 differs:** rerun the evaluation with the flags above.
+- **Everything matches but check 6 does not:** the cause is the environment (check 4).
+
 ## V3 = V2 + same-scene CutMix (`restormer_s1_enctap_map_c256b16_fft05_cutmix_500k.yml`)
 
 V3 - V2 = CutMix only (the config is written for the new server's A100: 8 x 2, as V2 runs there; port 29677).

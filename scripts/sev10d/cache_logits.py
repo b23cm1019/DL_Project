@@ -11,9 +11,13 @@ calibrator / gate / null path applies unchanged. Paths in the manifests stay thi
 every reader applies SEV10D_REMAP, so the same command works on another server.
 Outputs (<out>/manifests): train_full.jsonl (13,013 CDD-11 train + carved-val pairs: Stage 3 training),
 monitor.jsonl (20 carved-val TRAIN images per setting: in-training monitoring), test_full.jsonl (2,200 test).
+Packs are written in shards of --shard_size images (packs/<split>_maps_NNN.pack + shards/<split>_NNN.jsonl); a
+rerun with the same --out resumes after the last complete shard (shards/meta.json pins the weights and config).
 """
 import argparse
+import hashlib
 import json
+import os
 import sys
 import time
 import zlib
@@ -32,9 +36,27 @@ from sev10d.pack import PackWriter, remap  # noqa: E402
 ENCTAP = "/scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap/models"
 
 
-def annotate(model, rows, device, writer, pack_name, label):
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(remap(str(path)), "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 22), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_atomic(path, text):
+    """Write, fsync, then rename: the file either exists complete or not at all."""
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def annotate(model, rows, device, writer, pack_name, label, first=0):
     out, start = [], time.time()
-    for n, row in enumerate(rows):
+    for n, row in enumerate(rows, start=first):
         image = read_rgb_tensor(row["lq_path"])[None].to(device)
         map_logits, image_logits = model(image)
         cells = map_logits.float().cpu().numpy().astype(np.float16)
@@ -43,8 +65,8 @@ def annotate(model, rows, device, writer, pack_name, label):
                     "logits": [[round(v, 5) for v in r] for r in image_logits.float().cpu().tolist()],
                     "map": [pack_name, offset, nbytes], "map_shape": list(cells.shape)})
         if n % 1000 == 0:
-            print(json.dumps({"split": label, "done": n, "of": len(rows),
-                              "s_per_img": round((time.time() - start) / max(n, 1), 3)}), flush=True)
+            print(json.dumps({"split": label, "done": n, "shard_rows": len(rows),
+                              "s_per_img": round((time.time() - start) / max(n - first, 1), 3)}), flush=True)
     return out
 
 
@@ -64,6 +86,8 @@ def main():
                         help="canonical (this cluster's) path; SEV10D_REMAP is applied when writing")
     parser.add_argument("--monitor-per-setting", type=int, default=20)
     parser.add_argument("--limit", type=int, default=0, help="debug: rows per split (written under <out>/debug)")
+    parser.add_argument("--shard_size", type=int, default=1000,
+                        help="images per pack shard (saved and resumable); 0 = one shard per split")
     args = parser.parse_args()
 
     canonical = Path(args.out) / ("debug" if args.limit else "")
@@ -82,12 +106,49 @@ def main():
     assert len({r["id"] for r in train_rows}) == len(train_rows), "duplicate training ids"
     assert not {r["gt_path"] for r in test_rows} & {r["gt_path"] for r in train_rows}, "test GT in training rows"
 
+    # Shards: every --shard_size images the pack is closed (fsync + rename) and the shard's manifest rows are
+    # written atomically, so a crash loses at most one shard. A rerun with the same --out resumes after the last
+    # complete shard; it refuses if the analysis weights or config differ from the ones that started the cache.
+    shard_dir = root / "shards"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    meta = {"config": args.config, "generator": args.generator, "extractor": args.extractor,
+            "generator_sha256": sha256(args.generator), "extractor_sha256": sha256(args.extractor),
+            "config_sha256": sha256(args.config), "shard_size": args.shard_size,
+            "train_rows": len(train_rows), "test_rows": len(test_rows)}
+    meta_path = shard_dir / "meta.json"
+    if meta_path.exists():
+        old = json.loads(meta_path.read_text())
+        if old != meta:
+            raise ValueError(f"{meta_path} was started with different inputs: {old} vs {meta}")
+    else:
+        write_atomic(meta_path, json.dumps(meta, indent=2) + "\n")
+
     start = time.time()
     splits = {}
     for split, rows in (("train", train_rows), ("test", test_rows)):
-        writer = PackWriter(root / "packs" / f"{split}_maps.pack")
-        splits[split] = annotate(model, rows, device, writer, str(canonical / "packs" / f"{split}_maps.pack"), split)
-        writer.close()
+        size = args.shard_size or len(rows)
+        splits[split] = []
+        for index, first in enumerate(range(0, len(rows), size)):
+            chunk = rows[first:first + size]
+            name = f"{split}_maps_{index:03d}.pack"
+            done = shard_dir / f"{split}_{index:03d}.jsonl"
+            if done.exists():
+                cached = read(done)
+                pack = root / "packs" / name
+                end = max(r["map"][1] + r["map"][2] for r in cached)
+                if ([r["id"] for r in cached] != [r["id"] for r in chunk] or not pack.exists()
+                        or pack.stat().st_size != end):
+                    raise ValueError(f"shard {done} does not match its rows or pack; delete it to redo it")
+                splits[split].extend(cached)
+                print(json.dumps({"split": split, "shard": index, "rows": len(cached), "resumed": True}), flush=True)
+                continue
+            writer = PackWriter(root / "packs" / name)
+            out = annotate(model, chunk, device, writer, str(canonical / "packs" / name), split, first)
+            writer.close()
+            write_atomic(done, "".join(json.dumps(r) + "\n" for r in out))
+            splits[split].extend(out)
+            print(json.dumps({"split": split, "shard": index, "rows": len(out), "saved": True,
+                              "minutes": round((time.time() - start) / 60, 1)}), flush=True)
     carved_ids = {r["id"] for r in carved}
     by_setting = defaultdict(list)
     for row in splits["train"]:
