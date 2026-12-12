@@ -315,3 +315,59 @@ python scripts/sev10d/cdd_composites.py check --generator $SX/net_g_latest.pth -
   - The full Stage 2 validation (type F1, Stream B severity) about equal to the original run's last validation.
 - Stage 3 config: written once the start point is chosen. It is V3's config with the new cache manifest, and either
   the old or the new Stage 2 `net_g` as `pretrain_network_g`.
+
+## Arm PH = V3-new + per-pixel photometric maps (`restormer_s1_enctap_map_c256b16_fft05_cutmix_newanalyzer_photometric_500k.yml`)
+
+(Named PH, not P: P1/P2 are the colour-head / scale-matched arms of the signal ablation.)
+
+- What changes: `SeverityConditionedPhotometricRestormer`
+  (`basicsr/archs/severity_conditioned_photometric_restormer_arch.py`) computes two maps from the restorer's input:
+  illumination L (15x15 box mean of max RGB) and SNR (log10 local mean / local mean abs deviation, 5x5). They go
+  EARLY (zero-init conv added to the patch embedding, so every encoder level sees them) and LATE (zero-init per-pixel
+  FiLM at encoder skip 1, decoder level 1 and refinement, added to the global + map FiLM). 18.5k parameters.
+- Gap it targets: the 8x8-cell, 4-bin map cannot express per-pixel darkness or noise, nor the dark x noise
+  interaction (noise relatively stronger in dark regions); the encoder got no condition. Closed-form, local maps:
+  no labels, no cache, no crop / full-image mismatch, dataset-independent (LOL, unseen noise levels).
+- Everything else = V3-new: CutMix Stage 2 analyzer and its cache, old EncTap Stage 2 init, crop 256, effective
+  batch 16 (8 x 2 on the A100), FFT 0.5, CutMix, 750k cosine stopped at 500k. PH - V3-new = the photometric maps.
+- CPU checks (2026-12-12, old cluster): identical output to `SeverityConditionedMapRestormer` at init (max |diff| 0.0,
+  also on an odd size); gradients reach `photo_embed` and all three `photo_film` heads; all `photo_*` parameters
+  in the condition parameter group. Map ranges on CDD-11 test images: L mean clear 0.66 / low 0.44 / low_haze 0.59
+  (airlight lifts L: the haze map is still needed); SNR mean clear 0.67 / low 0.40.
+
+### What the new server needs
+
+1. Code (git pull): the arch file above, `basicsr/models/severity_full_finetune_model.py` ("photo_" condition
+   prefix), `scripts/evaluate_cdd11_full.py` (`--photometric`, `--photo_mode`), this config and the V3-new config.
+2. Weights: old EncTap Stage 2 `net_g_latest.pth` (init; already there from V1-V3) and the CutMix Stage 2
+   `net_g_latest.pth` / `net_extractor_latest.pth` (`Sev10D_Stage2_CDD_Restormer_EncTap_CutMix/models`; md5 6f5aa3a2... /
+   2c78f28d..., for evaluation).
+3. The CutMix-analyzer logits cache `sev10d_v1/stage3_cdd11_restormer_enctap_cutmix_logits` (13013 / 220 / 2200
+   rows, 10.6 GiB, sharded): copy it (manifests hold canonical paths; SEV10D_REMAP applies), or regenerate it there
+   with `scripts/sev10d/cache_logits.py --config options/sev10d/stage2_cdd_restormer_enctap_cutmix.yml` and the
+   CutMix Stage 2 weights (not byte-identical, ~1e-3).
+
+### Run
+
+```bash
+D=options/cdd_experiments/sev10d_crop256; C=$D/restormer_s1_enctap_map_c256b16_fft05_cutmix_newanalyzer_photometric_500k.yml
+CUDA_VISIBLE_DEVICES=0 SMOKE_ITERS=200 CONFIG=$C bash slurm/sev10d/train.sh       # memory at 8 x 2, losses ~ V3-new's
+CUDA_VISIBLE_DEVICES=0 SEV10D_PORT=29679 CONFIG=$C nohup bash slurm/sev10d/train.sh > logs/ph_photometric.out 2>&1 &
+```
+
+### Evaluate at 100k (paired with V3-new at 100k: run V3-new's eval with the same analyzer flags first)
+
+```bash
+E2=/scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap_CutMix/models
+X=/scratch/p26cs0003/krish/sevdcpt/experiments
+NEW="--mode full --backbone restormer --num_types 10 --analysis_config options/sev10d/stage2_cdd_restormer_enctap_cutmix.yml \
+  --generator $E2/net_g_latest.pth --extractor $E2/net_extractor_latest.pth --out_dir /scratch/p26cs0003/krish/sevdcpt/eval --map"
+P=$X/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_Photometric_500k/models/net_g_100000.pth
+python scripts/evaluate_cdd11_full.py $NEW --photometric --ckpt $P --tag ph_photometric_100k --error_bands
+python scripts/evaluate_cdd11_full.py $NEW --photometric --photo_mode flat --ckpt $P --tag ph_photometric_100k_photoflat
+python scripts/paired_compare.py ph_photometric_100k v3new_a2_100k            # PH effect (target: low / low+X settings)
+python scripts/paired_compare.py ph_photometric_100k ph_photometric_100k_photoflat   # does it use the per-pixel layout?
+```
+
+Accept: paired 95% CI above 0; low and low+X settings up by more than ~0.17 dB (run-to-run noise); no single
+setting worse by more than 0.17; high-band error share of the low-light settings down in `error_bands`.

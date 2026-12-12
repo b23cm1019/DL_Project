@@ -21,7 +21,7 @@ from basicsr.utils import get_root_logger
 from basicsr.utils.registry import MODEL_REGISTRY
 
 _CONDITION_PREFIXES = ("calibrator", "null_logits", "gate_logit", "condition_projector",
-                       "middle_film", "decoder_film", "skip_film", "map_film", "colour_head")
+                       "middle_film", "decoder_film", "skip_film", "map_film", "colour_head", "photo_")
 _ENCODER_PREFIXES = ("intro", "encoders", "downs", "middle_blks")
 
 

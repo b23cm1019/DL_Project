@@ -177,7 +177,18 @@ def build(args, device):
     p_arm = args.colour_head or args.scale_matched
     if p_arm and (args.backbone != "restormer" or args.map):
         raise ValueError("--colour_head / --scale_matched (arm P) need --backbone restormer and no --map")
-    if args.map:
+    if args.photometric and not args.map:
+        raise ValueError("--photometric (arm PH) needs --map")
+    if args.photo_mode != "full" and not args.photometric:
+        raise ValueError("--photo_mode needs --photometric")
+    if args.photometric:
+        from basicsr.archs.severity_conditioned_photometric_restormer_arch import (
+            SeverityConditionedPhotometricRestormer)
+        net = SeverityConditionedPhotometricRestormer(**RESTORMER_ARGS, **full_kwargs)
+        if args.photo_mode == "flat":   # diagnostic: each photometric map replaced by its image mean (no layout)
+            photo = net._photo
+            net._photo = lambda image: photo(image).mean((2, 3), keepdim=True).expand(-1, -1, *image.shape[-2:])
+    elif args.map:
         from basicsr.archs.severity_conditioned_map_restormer_arch import SeverityConditionedMapRestormer
         net = SeverityConditionedMapRestormer(**RESTORMER_ARGS, **full_kwargs)
     elif p_arm:
@@ -191,7 +202,7 @@ def build(args, device):
         net = SeverityConditionedFullNAFNet(**NAFNET_ARGS, **full_kwargs)
     missing, unexpected = net.load_state_dict(load_state(args.ckpt, key), strict=False)
     if missing or unexpected:
-        if p_arm:   # a wrong P flag would silently drop the colour head: refuse
+        if p_arm or args.photometric:   # a wrong P / PH flag would silently drop modules: refuse
             raise ValueError(f"checkpoint does not match the P flags: missing={missing} unexpected={unexpected}")
         print(f"[WARN] missing={missing} unexpected={unexpected}")
     if args.analysis_config:
@@ -289,6 +300,11 @@ def main():
                         help="arm P1: SeverityConditionedPRestormer with the output colour head")
     parser.add_argument("--scale_matched", action="store_true",
                         help="arm P2: SeverityConditionedPRestormer with scale-matched FiLM placement")
+    parser.add_argument("--photometric", action="store_true",
+                        help="arm PH: SeverityConditionedPhotometricRestormer (with --map): + per-pixel illumination "
+                             "and SNR maps computed from the input (early patch embedding + full-res FiLM)")
+    parser.add_argument("--photo_mode", default="full", choices=["full", "flat"],
+                        help="--photometric only, diagnostic: flat = each photometric map replaced by its image mean")
     parser.add_argument("--tile", type=int, default=0,
                         help="--mode full: restore in overlapping tile x tile windows (0 = whole image)")
     parser.add_argument("--tile_overlap", type=int, default=32)
@@ -346,7 +362,7 @@ def main():
     summary = {
         "tag": args.tag, "mode": args.mode, "ckpt": args.ckpt, "flags": {
             k: getattr(args, k) for k in ("shuffle_condition", "no_calibrator", "no_gate", "constant_condition",
-                                          "temperatures", "num_types", "analysis_config", "map", "map_mode", "colour_head", "scale_matched",
+                                          "temperatures", "num_types", "analysis_config", "map", "map_mode", "colour_head", "scale_matched", "photometric", "photo_mode",
                                           "tile", "tile_overlap", "tile_blend", "manifest")},
         "avg_psnr": float(np.mean([r["psnr"] for r in table])),
         "avg_ssim": float(np.mean([r["ssim"] for r in table])),
