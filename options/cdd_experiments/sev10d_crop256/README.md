@@ -371,3 +371,95 @@ python scripts/paired_compare.py ph_photometric_100k ph_photometric_100k_photofl
 
 Accept: paired 95% CI above 0; low and low+X settings up by more than ~0.17 dB (run-to-run noise); no single
 setting worse by more than 0.17; high-band error share of the low-light settings down in `error_bands`.
+
+## Zero-shot real haze: Dense-Haze, NH-HAZE, O-HAZE (500k checkpoints)
+
+CDD-11 haze is a smooth synthetic overlay (a 32 px oracle gain/offset fit of the hazy input already gives 44 dB), so
+39.6 dB there says little about real haze. These three NTIRE sets are real haze from a haze machine, captured with
+the same camera with and without haze. None of our models has seen them: this is a zero-shot test.
+
+| Set | Pairs | Size | Evaluated at |
+|---|---|---|---|
+| Dense-Haze (NTIRE 2019) | 55 | 1600x1200 | full resolution |
+| NH-HAZE (NTIRE 2020, non-homogeneous) | 55 | 1600x1200 | full resolution |
+| O-HAZE (NTIRE 2018) | 45 | 2596x3242 to 5456x3632 | hazy and GT resized (INTER_AREA) to long side 1600 |
+
+O-HAZE is resized because `--tile` is not supported with `--map`, and up to 20 MP does not fit in GPU memory.
+
+### 1. Data and manifest (run once; set ROOT to where the data should live)
+
+```bash
+ROOT=/scratch/p26cs0003/krish/datasets/standard/test/real_haze     # new server: your own dataset folder
+mkdir -p $ROOT/_zips && cd $ROOT/_zips
+curl -sSLO https://data.vision.ee.ethz.ch/cvl/ntire18/o-haze/O-HAZE.zip                         # 573 MB
+curl -sSLO https://data.vision.ee.ethz.ch/cvl/ntire19/dense-haze/files/Dense_Haze_NTIRE19.zip   # 245 MB
+curl -sSLO https://data.vision.ee.ethz.ch/cvl/ntire20/nh-haze/files/NH-HAZE.zip                 # 331 MB
+cd $ROOT && for z in _zips/*.zip; do n=$(basename $z .zip); mkdir -p $n && unzip -q -o $z -d $n; done
+mv "O-HAZE/# O-HAZY NTIRE 2018" O-HAZE/O-HAZE && rm -rf _zips
+cd -   # back to the repo
+python - "$ROOT" <<'PY'
+import glob, json, os, re, sys, cv2
+R = sys.argv[1]; rows = []
+for f in sorted(glob.glob(R + "/Dense_Haze_NTIRE19/hazy/*_hazy.png")):
+    i = os.path.basename(f).split("_")[0]
+    rows.append(dict(id=f"dense_{i}", setting="dense_haze", lq_path=f, gt_path=f"{R}/Dense_Haze_NTIRE19/GT/{i}_GT.png"))
+for f in sorted(glob.glob(R + "/NH-HAZE/NH-HAZE/*_hazy.png")):
+    i = os.path.basename(f).split("_")[0]
+    rows.append(dict(id=f"nh_{i}", setting="nh_haze", lq_path=f, gt_path=f"{R}/NH-HAZE/NH-HAZE/{i}_GT.png"))
+out = R + "/O-HAZE/O-HAZE_long1600"; os.makedirs(out + "/hazy", exist_ok=True); os.makedirs(out + "/GT", exist_ok=True)
+gts = {re.match(r"(\d+)_", os.path.basename(g)).group(1): g for g in glob.glob(R + "/O-HAZE/O-HAZE/GT/*")}
+for f in sorted(glob.glob(R + "/O-HAZE/O-HAZE/hazy/*")):
+    i = re.match(r"(\d+)_", os.path.basename(f)).group(1)
+    x, g = cv2.imread(f), cv2.imread(gts[i]); assert x.shape == g.shape, f
+    s = 1600 / max(x.shape[:2]); size = (round(x.shape[1] * s), round(x.shape[0] * s))
+    lq, gt = f"{out}/hazy/{i}_hazy.png", f"{out}/GT/{i}_GT.png"
+    cv2.imwrite(lq, cv2.resize(x, size, interpolation=cv2.INTER_AREA)); cv2.imwrite(gt, cv2.resize(g, size, interpolation=cv2.INTER_AREA))
+    rows.append(dict(id=f"ohaze_{i}", setting="o_haze", lq_path=lq, gt_path=gt))
+assert len(rows) == 155 and all(os.path.exists(r["lq_path"]) and os.path.exists(r["gt_path"]) for r in rows)
+open(R + "/real_haze_all.jsonl", "w").writelines(json.dumps(r) + "\n" for r in rows)
+print("155 rows ->", R + "/real_haze_all.jsonl")
+PY
+```
+
+### 2. Evaluate (each model with its own analyzer, as on CDD-11)
+
+```bash
+M=$ROOT/real_haze_all.jsonl
+X=/scratch/p26cs0003/krish/sevdcpt/experiments; S2=/scratch/p26cs0003/krish/experiments
+E=$S2/Sev10D_Stage2_CDD_Restormer_EncTap/models; E2=$S2/Sev10D_Stage2_CDD_Restormer_EncTap_CutMix/models
+OUT="--out_dir /scratch/p26cs0003/krish/sevdcpt/eval --map --error_bands --manifest $M"
+python scripts/evaluate_cdd11_full.py --mode full --backbone restormer --num_types 10 \
+  --analysis_config options/sev10d/stage2_cdd_restormer_enctap_cutmix.yml --generator $E2/net_g_latest.pth --extractor $E2/net_extractor_latest.pth $OUT \
+  --ckpt $X/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_500k/models/net_g_500000.pth --tag v3new_a2_500k_realhaze
+python scripts/evaluate_cdd11_full.py --mode full --backbone restormer --num_types 10 \
+  --analysis_config options/sev10d/stage2_cdd_restormer_enctap.yml --generator $E/net_g_latest.pth --extractor $E/net_extractor_latest.pth $OUT \
+  --ckpt $X/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_500k/models/net_g_500000.pth --tag v2_c256b16_fft05_500k_realhaze
+python scripts/paired_compare.py v3new_a2_500k_realhaze v2_c256b16_fft05_500k_realhaze
+```
+
+The JSON `per_setting` gives the all-images score per set. Papers that train on these sets test on 5 held-out
+pairs (Dense-Haze / NH-HAZE 51-55, O-HAZE 41-45); score that split from `per_image`:
+
+```bash
+python - /scratch/p26cs0003/krish/sevdcpt/eval/v3new_a2_500k_realhaze.json <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); split = {"dense_haze": 51, "nh_haze": 51, "o_haze": 41}
+for g, first in split.items():
+    rows = [r for r in d["per_image"] if r["group"] == g]
+    test = [r for r in rows if int(r["id"].split("_")[-1]) >= first]
+    mean = lambda rs, k: sum(r[k] for r in rs) / len(rs)
+    print(f"{g:11s} all {len(rows):2d}: {mean(rows,'psnr'):.2f} / {mean(rows,'ssim'):.3f}   test {len(test)}: {mean(test,'psnr'):.2f} / {mean(test,'ssim'):.3f}")
+PY
+```
+
+### 3. Published numbers to compare with (PSNR / SSIM)
+
+| Set | Trained on the set itself (50 or 40 pairs), 5-pair test | Trained on RESIDE OTS, tested without finetuning |
+|---|---|---|
+| Dense-Haze | ConvIR (TPAMI 2024) 17.45 / 0.648, Dehamer (CVPR 2022) 16.62 / 0.560 | none found |
+| NH-HAZE | ConvIR 20.65 / 0.807, Dehamer 20.66 / 0.684, FFA-Net 19.87 / 0.692 | FFA-Net 14.8 / 0.638, MSBDN 14.1 / 0.602, GridDehazeNet 13.4 / 0.548, FGDNet 15.8 / 0.648 |
+| O-HAZE | ConvIR 25.25 / 0.784 | FFA-Net 18.3 / 0.766, MSBDN 18.2 / 0.750, GridDehazeNet 17.2 / 0.712, FGDNet 19.1 / 0.786 |
+
+Sources: ConvIR README (github.com/c-yn/ConvIR); Dehamer / FFA-Net rows as tabulated in HAA-Net (arXiv 2407.11505);
+RESIDE-OTS rows from FGDNet (MDPI Algorithms 19(5):341, 2026; test images and resolution not stated). Only the
+right-hand column is a like-for-like zero-shot comparison; the left-hand column trained on the same camera and haze.
