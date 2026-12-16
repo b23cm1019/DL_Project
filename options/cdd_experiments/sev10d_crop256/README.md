@@ -372,6 +372,121 @@ python scripts/paired_compare.py ph_photometric_100k ph_photometric_100k_photofl
 Accept: paired 95% CI above 0; low and low+X settings up by more than ~0.17 dB (run-to-run noise); no single
 setting worse by more than 0.17; high-band error share of the low-light settings down in `error_bands`.
 
+#### Brightness bands: where in brightness PH should help (`--brightness_bands`)
+
+Each test image's pixels are split into its darkest / midtone / brightest third by the DEGRADED INPUT's local
+illumination (PH's own L map: 15 x 15 box mean of max RGB), by rank. The split depends on the test image only, so
+every model is scored on the same pixels and the band metrics pair per image. Per band: PSNR (`psnr_dark`,
+`psnr_midtone`, `psnr_bright`), mean L of the band, and the share of the band's error at periods < 8 px (the
+`error_bands` high band, so noise / texture in the dark third is visible). Bands are computed from the original
+input also for `--passes 2`. Existing results have no band fields: re-run both arms with the flag.
+
+```bash
+python scripts/evaluate_cdd11_full.py $NEW --photometric --ckpt $P --tag ph_photometric_100k_bb --error_bands --brightness_bands
+python scripts/evaluate_cdd11_full.py $NEW --ckpt <V3-new net_g_100000.pth> --tag v3new_a2_100k_bb --error_bands --brightness_bands
+for m in psnr_dark psnr_midtone psnr_bright; do python scripts/paired_compare.py ph_photometric_100k_bb v3new_a2_100k_bb $m; done
+```
+
+PH is supported here if the dark-third gain on low / low+X is larger than the bright-third gain (paired CI above 0)
+and the dark third's high-frequency error share goes down. CPU checks (2026-12-14): the three thirds' MSE average
+to the whole-image MSE and their high-band parts to `error_bands`' high band (both to 1e-15); an error placed only
+on dark pixels appears only in `psnr_dark`; white noise is ~95% high band and a smooth ramp ~0-1% in every band.
+
+## Arm F = V3-new + local phase-aware high-band FFT loss (`restormer_s1_enctap_map_c256b16_fft05_cutmix_newanalyzer_localfft_500k.yml`)
+
+- What changes: loss only. `fft_local_highband_l1` in `basicsr/models/severity_full_finetune_model.py` (switched on by
+  `train.fft_local_weight > 0`; default 0, so every other config is unchanged): mean |FFT| of Hann-windowed 32 x 32
+  tiles of the error (stride 16, reflect pad 16), over the bins with radius >= 1/8 cycle/px. The model, the analyzer,
+  the cache and the eval flags are V3-new's.
+- Gap it targets: the global amplitude loss has no phase and no locality, so it cannot penalise noise or texture in
+  the wrong place. The 'high' band (periods < 8 px) holds 61-79 % of V1 500k's error on the low-light settings.
+- Why 32 px: the FFT of a P-px tile resolves frequency in steps of 1/P. With the Hann window (~2-bin smear) the 1/8
+  cutoff needs P >= 32; at P = 8 every non-DC bin is 'high' and the term collapses into a mean-removed pixel L1. The
+  noise level changes at object scale (brightening gain follows scene brightness), so 32 px is local enough.
+- CPU checks (2026-12-13, old cluster):
+  - loss 0 and finite gradient for identical images; float64 gradcheck passes; bf16 output gives an fp32 loss;
+    odd sizes work; inputs smaller than the patch raise.
+  - Hann windows at 50 % overlap sum to 1 over every crop pixel (min 1.000000).
+  - band selectivity at equal error RMS: dc offset and ramp 0.00000, period 64 0.00002, period 16 0.00005,
+    period 4 0.00096, white noise 0.00661. Without the window the ramp leaks 0.00016 into the high band.
+  - texture placed 9 / 13 px off: global amplitude loss 2e-9 (blind), arm F 0.0093.
+  - two real-data training steps with the model class: weight 0 gives exactly V3-new's l_total; weight > 0 logs
+    `l_fft_local`, outputs finite and different.
+- Weight 1.0, measured on 40 real 256 crops (seeded, 21 low-light): gradient-norm ratio arm F / L1 = 0.377-0.380 at
+  the Stage 2 init, V3-new 100k and V3-new 400k (constant, as for L1-type losses); amplitude term 1.004 (so 0.5 ->
+  0.50x). Cosine with the L1 gradient +0.15 (init) to +0.46 (400k, low-light). Loss ratio l_fft_local / l_pix:
+  0.10 (init), 0.25 (100k), 0.31 (400k); larger on low-light crops (0.36 at 400k) than others (0.21).
+
+### Run (old cluster, Blackwell; same submission as V3-new)
+
+```bash
+C=options/cdd_experiments/sev10d_crop256/restormer_s1_enctap_map_c256b16_fft05_cutmix_newanalyzer_localfft_500k.yml
+# smoke (200 updates, *_smoke dir): memory at 16 x 1 (the term adds a few hundred MB) and l_fft_local in the log
+sbatch --job-name=f_smoke --partition=large --qos=phd --nodelist=cn07 --cpus-per-task=12 --mem=64G --time=0-02:00:00 \
+  --export=ALL,CONFIG=$C,MIN_GPU_MEM_GB=90,SMOKE_ITERS=200 slurm/sev10d/train.sh
+sbatch --job-name=armF_localfft --partition=large --qos=phd --nodelist=cn07 --cpus-per-task=12 --mem=64G \
+  --time=5-18:00:00 --export=ALL,CONFIG=$C,MIN_GPU_MEM_GB=90 slurm/sev10d/train.sh
+```
+
+On cn07 a separate smoke job releases the Blackwell when it ends, and a new job gets the lowest free GPU index
+(an A6000 if one is free: the 90 GB guard then exits at once). So when a Blackwell is the only free GPU, prefer the
+full run directly and treat its first ~1k updates as the smoke test (memory, s/update ~0.8, l_fft_local / l_pix
+~0.1). Out of memory at 16: `batch_size_per_gpu: 8`, `accumulation_steps: 2` (exact). Resume: `AUTO_RESUME=1`.
+
+### Evaluate at 100k (paired with V3-new at 100k, same analyzer flags; `$NEW` as in the Arm PH section)
+
+```bash
+F=$X/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_LocalFFT_500k/models/net_g_100000.pth
+python scripts/evaluate_cdd11_full.py $NEW --ckpt $F --tag armF_localfft_100k --error_bands
+python scripts/paired_compare.py armF_localfft_100k v3new_a2_100k
+```
+
+Accept: paired 95% CI above 0; low and low+X settings up by more than ~0.17 dB; no single setting worse by more
+than 0.17; the high-band share of the low-light error (`error_bands`) down vs V3-new.
+
+## Arm F+PH = first draft of the full method (`restormer_s1_enctap_map_c256b16_fft05_cutmix_newanalyzer_localfft_photometric_500k.yml`)
+
+- What it is: V3-new + Arm F's local high-band FFT loss + Arm PH's illumination / SNR maps. The config is PH's with
+  F's three loss keys (`fft_local_weight 1.0`, `fft_local_patch 32`, `fft_local_cutoff 0.125`) and its own name / root /
+  port (29684). No new code: the loss is in `SeverityFullFinetuneModel` (any network) and the maps are computed from
+  the input inside `SeverityConditionedPhotometricRestormer.forward`.
+- Same init (old EncTap Stage 2 net_g), analyzer + cache (CutMix Stage 2), schedule (750k cosine, stopped at 500k),
+  batch 8 x 2 (= 16 x 1), seed. At matched iterations: F+PH - F = maps on top of the loss; F+PH - PH = loss on top
+  of the maps; F+PH - V3-new = both.
+- CPU check (2026-12-16, old cluster): built from this config with the Stage 2 init (53 missing keys = the zero-init
+  condition and photometric layers, as PH), forward + L1 + 0.5 amplitude + 1.0 local FFT, backward: all losses and
+  gradients finite, the photometric layers get gradients.
+- New server needs (git pull): `basicsr/models/severity_full_finetune_model.py` (Arm F loss) and this config; the rest is
+  PH's list above (arch, CutMix Stage 2 weights, CutMix logits cache).
+
+### Run
+
+```bash
+C=options/cdd_experiments/sev10d_crop256/restormer_s1_enctap_map_c256b16_fft05_cutmix_newanalyzer_localfft_photometric_500k.yml
+# New server (A100 80 GB, 8 x 2 as in the config):
+CUDA_VISIBLE_DEVICES=0 SMOKE_ITERS=200 CONFIG=$C bash slurm/sev10d/train.sh          # memory; l_fft_local / l_pix ~0.1
+CUDA_VISIBLE_DEVICES=0 SEV10D_PORT=29684 CONFIG=$C nohup bash slurm/sev10d/train.sh > logs/armFPH.out 2>&1 &
+# Old cluster (Blackwell; 8 x 2 also fits there and is exact, or set batch 16 / accumulation 1 for speed):
+sbatch --job-name=armFPH --partition=large --qos=phd --nodelist=cn07 --cpus-per-task=12 --mem=64G \
+  --time=5-18:00:00 --export=ALL,CONFIG=$C,MIN_GPU_MEM_GB=90,SEV10D_PORT=29684 slurm/sev10d/train.sh
+```
+
+Resume after a stop: `AUTO_RESUME=1`. To continue to 750k later: `total_iter: 750000` and resume (same cosine).
+
+### Evaluate (100k first, then 500k; `$NEW` / `$X` as in the Arm PH section)
+
+```bash
+FP=$X/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_LocalFFT_Photometric_500k/models/net_g_100000.pth
+python scripts/evaluate_cdd11_full.py $NEW --photometric --ckpt $FP --tag armFPH_100k --error_bands --brightness_bands
+python scripts/paired_compare.py armFPH_100k armF_localfft_100k        # maps on top of the loss
+python scripts/paired_compare.py armFPH_100k ph_photometric_100k       # loss on top of the maps
+python scripts/paired_compare.py armFPH_100k v3new_a2_100k             # both
+```
+
+Pairing across servers: per-image JSONs pair only if the test images are identical (check md5s; see the
+cross-server checks above). Take F+PH as the final recipe only if it beats F with a paired CI above 0; otherwise PH
+stays an appendix variant.
+
 ## Zero-shot real haze: Dense-Haze, NH-HAZE, O-HAZE (500k checkpoints)
 
 CDD-11 haze is a smooth synthetic overlay (a 32 px oracle gain/offset fit of the hazy input already gives 44 dB), so

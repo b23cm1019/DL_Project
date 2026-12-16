@@ -108,6 +108,43 @@ def error_bands(output, gt):
     return rec
 
 
+BRIGHTNESS_BANDS = ("dark", "midtone", "bright")   # not "mid": mse_mid is an error_bands key
+
+
+def brightness_bands(output, gt, lq):
+    """Where in brightness is the error? output / gt / lq [1, 3, H, W] in [0, 1] (output already uint8-rounded).
+    Pixels are split into the darkest / middle / brightest THIRD of the image by the DEGRADED INPUT's local
+    illumination (arm PH's L map: 15 x 15 box mean of max RGB, photometric_maps), by rank, so each band has exactly
+    a third of the pixels. The split depends on the test image only, so every model (and every --passes pass) is
+    scored on the same pixels and band metrics pair per image. Per band:
+      psnr_<band>      PSNR on the band's pixels (all 3 channels, as calculate_psnr)
+      illum_<band>     mean input illumination L of the band (how dark it is)
+      mse_<band>, mse_high_<band>   squared error and its part at periods < 8 px (spatial frequency >= 1/8, the
+                       'high' band of error_bands): the error is high-passed over the whole image (FFT), then
+                       its energy is summed over the band's pixels."""
+    from basicsr.archs.severity_conditioned_photometric_restormer_arch import photometric_maps
+    illum = photometric_maps(lq)[0, 0].flatten()
+    n = illum.numel()
+    label = torch.empty(n, dtype=torch.long, device=illum.device)
+    label[torch.argsort(illum, stable=True)] = torch.arange(n, device=illum.device) * 3 // n
+    e = (output - gt)[0].double()                                              # [3, H, W]
+    h, w = e.shape[-2:]
+    r = torch.sqrt(torch.fft.fftfreq(h, device=e.device, dtype=torch.float64)[:, None] ** 2
+                   + torch.fft.fftfreq(w, device=e.device, dtype=torch.float64)[None] ** 2)
+    e_high = torch.fft.ifft2(torch.fft.fft2(e) * (r >= BANDS[-1][1]), s=(h, w)).real
+    sq, sq_high = (e * e).sum(0).flatten(), (e_high * e_high).sum(0).flatten()  # summed over channels, per pixel
+    rec = {}
+    for index, name in enumerate(BRIGHTNESS_BANDS):
+        sel = label == index
+        count = 3 * int(sel.sum())
+        mse = float(sq[sel].sum() / count)
+        rec[f"psnr_{name}"] = float("inf") if mse == 0 else float(10 * np.log10(1.0 / mse))
+        rec[f"illum_{name}"] = float(illum[sel].mean())
+        rec[f"mse_{name}"] = mse
+        rec[f"mse_high_{name}"] = float(sq_high[sel].sum() / count)
+    return rec
+
+
 def region_psnr(output, gt, row, min_pixels=1000):
     """PSNR (uint8-rounded, as calculate_psnr) on the A side / B side / soft boundary of a composite's mask.
     output, gt: [1, 3, H, W] in [0, 1]; row['mask_path']: uint8 mask, 255 = A. Rows without a mask give {}."""
@@ -179,6 +216,8 @@ def build(args, device):
         raise ValueError("--colour_head / --scale_matched (arm P) need --backbone restormer and no --map")
     if args.photometric and not args.map:
         raise ValueError("--photometric (arm PH) needs --map")
+    if args.rhead and not (args.analysis_config and args.map):
+        raise ValueError("--rhead (arm R-head) needs --analysis_config and --map")
     if args.photo_mode != "full" and not args.photometric:
         raise ValueError("--photo_mode needs --photometric")
     if args.photometric:
@@ -205,7 +244,12 @@ def build(args, device):
         if p_arm or args.photometric:   # a wrong P / PH flag would silently drop modules: refuse
             raise ValueError(f"checkpoint does not match the P flags: missing={missing} unexpected={unexpected}")
         print(f"[WARN] missing={missing} unexpected={unexpected}")
-    if args.analysis_config:
+    if args.rhead:
+        # Arm R-head: the same frozen trunk + Stage-2 head, plus the trained head copy, routed (types of the
+        # Stage-2 head, severity / map of present types from the trained head): basicsr/models/severity_rhead_model.py
+        from basicsr.models.severity_rhead_model import RoutedAnalysis
+        analysis = RoutedAnalysis(args.analysis_config, args.generator, args.extractor, args.rhead)
+    elif args.analysis_config:
         # Sev10D map-head analysis copy (S0 / S1 of the signal ablation): returns (map logits, image logits)
         sys.path.insert(0, str(Path(__file__).resolve().parent / "sev10d"))
         from cache_conditions import AnalysisCopy as MapAnalysisCopy
@@ -318,6 +362,16 @@ def main():
                         help="composite manifests (rows with mask_path, e.g. scripts/sev10d/cdd_composites.py): also "
                              "PSNR on the A side (mask >= 0.95), the B side (mask <= 0.05) and the soft boundary "
                              "between them (per_image psnr_a / psnr_b / psnr_edge; summary 'regions')")
+    parser.add_argument("--brightness_bands", action="store_true",
+                        help="also PSNR and high-frequency error on the darkest / middle / brightest third of each "
+                             "image's pixels, ranked by the degraded input's local illumination (arm PH's L map) "
+                             "(per_image psnr_dark / psnr_midtone / psnr_bright, ...; summary 'brightness_bands')")
+    parser.add_argument("--passes", type=int, default=1,
+                        help="recurrent test: pass p > 1 feeds the clamped output of pass p - 1 back through the full "
+                             "network (analysis recomputed from it); pass p is saved as <tag>_pass<p> (pass 1 as <tag>)")
+    parser.add_argument("--rhead", default=None,
+                        help="arm R-head: trained analyzer head (net_rhead_<iter>.pth); needs --analysis_config and "
+                             "the Stage-2 --generator / --extractor the head was trained from")
     parser.add_argument("--manifest", default=None,
                         help="evaluate the rows of this jsonl {id, setting, lq_path, gt_path} instead of the "
                              "CDD-11 test folders (e.g. the same-scene composite test set)")
@@ -331,27 +385,48 @@ def main():
         records = [r for r in records if (seen.__setitem__(r["setting"], seen[r["setting"]] + 1)
                                           or seen[r["setting"]] <= args.limit_per_setting)]
 
-    psnr, ssim, per_image = defaultdict(list), defaultdict(list), []
+    if args.passes < 1:
+        raise ValueError("--passes must be >= 1")
+    if args.passes > 1 and args.shuffle_condition:
+        raise ValueError("--passes > 1 is not defined with --shuffle_condition")
+    # one (psnr, ssim, per_image) per pass; pass p > 1 restores the clamped output of pass p - 1 with the full
+    # network, so the analysis (severity logits + map) is recomputed from that output
+    passes = [(defaultdict(list), defaultdict(list), []) for _ in range(args.passes)]
     start = time.time()
     with torch.inference_mode():
         for index, row in enumerate(records):
             image = read_rgb_tensor(row["lq_path"])[None].to(device)
             gt_t = read_rgb_tensor(row["gt_path"])[None]
-            out_t = run(image, row).clamp(0, 1).float()
-            output, gt = out_t.cpu().numpy(), gt_t.numpy()
-            psnr[row["setting"]].append(calculate_psnr(output, gt, 0))
-            ssim[row["setting"]].append(calculate_ssim(output, gt, 0))
-            # per-image records (same format as scripts/sev10d/evaluate_stage3.py) for paired comparisons
-            per_image.append({"id": row["id"], "group": row["setting"],
-                              "psnr": float(psnr[row["setting"]][-1]), "ssim": float(ssim[row["setting"]][-1])})
-            if args.error_bands:
-                # on the uint8-rounded output, as PSNR is measured
-                per_image[-1].update(error_bands(torch.round(out_t * 255) / 255, gt_t.to(device)))
-            if args.regions:
-                per_image[-1].update(region_psnr(output, gt, row))
+            gt = gt_t.numpy()
+            source = image
+            for psnr, ssim, per_image in passes:
+                out_t = run(source, row).clamp(0, 1).float()
+                source = out_t
+                output = out_t.cpu().numpy()
+                psnr[row["setting"]].append(calculate_psnr(output, gt, 0))
+                ssim[row["setting"]].append(calculate_ssim(output, gt, 0))
+                # per-image records (same format as scripts/sev10d/evaluate_stage3.py) for paired comparisons
+                per_image.append({"id": row["id"], "group": row["setting"],
+                                  "psnr": float(psnr[row["setting"]][-1]), "ssim": float(ssim[row["setting"]][-1])})
+                if args.error_bands:
+                    # on the uint8-rounded output, as PSNR is measured
+                    per_image[-1].update(error_bands(torch.round(out_t * 255) / 255, gt_t.to(device)))
+                if args.regions:
+                    per_image[-1].update(region_psnr(output, gt, row))
+                if args.brightness_bands:
+                    # bands from the ORIGINAL degraded input (also for pass > 1); uint8-rounded output, as PSNR
+                    per_image[-1].update(brightness_bands(torch.round(out_t * 255) / 255, gt_t.to(device), image))
             if index % 200 == 0:
-                print(f"{index}/{len(records)} {row['setting']} psnr={psnr[row['setting']][-1]:.2f}", flush=True)
+                print(f"{index}/{len(records)} {row['setting']} psnr=" + " -> ".join(
+                    f"{p[0][row['setting']][-1]:.2f}" for p in passes), flush=True)
+    seconds_per_image = (time.time() - start) / max(len(records), 1)
+    for number, (psnr, ssim, per_image) in enumerate(passes, 1):
+        # pass 1 is written under --tag exactly as before; pass p > 1 under <tag>_pass<p>
+        report(args, args.tag if number == 1 else f"{args.tag}_pass{number}", number, records, params, psnr, ssim,
+               per_image, seconds_per_image)
 
+
+def report(args, tag, number, records, params, psnr, ssim, per_image, seconds_per_image):
     table = []
     groups = list(CDD11_SETTINGS) + [g for g in dict.fromkeys(r["setting"] for r in records) if g not in CDD11_SETTINGS]
     for setting in groups:
@@ -360,13 +435,14 @@ def main():
                           "psnr": float(np.mean(psnr[setting])), "ssim": float(np.mean(ssim[setting])),
                           "n": len(psnr[setting])})
     summary = {
-        "tag": args.tag, "mode": args.mode, "ckpt": args.ckpt, "flags": {
+        "tag": tag, "passes": args.passes, "pass": number, "mode": args.mode, "ckpt": args.ckpt, "flags": {
             k: getattr(args, k) for k in ("shuffle_condition", "no_calibrator", "no_gate", "constant_condition",
                                           "temperatures", "num_types", "analysis_config", "map", "map_mode", "colour_head", "scale_matched", "photometric", "photo_mode",
-                                          "tile", "tile_overlap", "tile_blend", "manifest")},
+                                          "tile", "tile_overlap", "tile_blend", "manifest",
+                                          "brightness_bands", "rhead")},
         "avg_psnr": float(np.mean([r["psnr"] for r in table])),
         "avg_ssim": float(np.mean([r["ssim"] for r in table])),
-        "seconds_per_image": (time.time() - start) / max(len(records), 1),
+        "seconds_per_image": seconds_per_image,   # all passes
         **params, "per_setting": table, "per_image": per_image,
     }
     if args.error_bands:
@@ -387,14 +463,25 @@ def main():
                 ((k, [r[k] for r in per_image if g in ("ALL", r["group"]) and r.get(k) is not None])
                  for k in ("psnr_a", "psnr_b", "psnr_edge"))}
             for g in [r["setting"] for r in table] + ["ALL"]}
+    if args.brightness_bands:
+        # per group and band: mean per-image band PSNR, mean band illumination, and the energy-weighted share of
+        # the band's error at periods < 8 px
+        summary["brightness_bands"] = {
+            g: {k: v for name in BRIGHTNESS_BANDS for k, v in (
+                (f"psnr_{name}", float(np.mean([r[f"psnr_{name}"] for r in rows]))),
+                (f"illum_{name}", float(np.mean([r[f"illum_{name}"] for r in rows]))),
+                (f"share_high_{name}", sum(r[f"mse_high_{name}"] for r in rows)
+                 / max(sum(r[f"mse_{name}"] for r in rows), 1e-12)))}
+            for g in [r["setting"] for r in table] + ["ALL"]
+            for rows in [[r for r in per_image if g in ("ALL", r["group"])]]}
     out = Path(remap(args.out_dir))   # SEV10D_REMAP; ckpt/test/image paths are remapped where they are read
     out.mkdir(parents=True, exist_ok=True)
-    (out / f"{args.tag}.json").write_text(json.dumps(summary, indent=2))
-    with open(out / f"{args.tag}.csv", "w", newline="") as handle:
+    (out / f"{tag}.json").write_text(json.dumps(summary, indent=2))
+    with open(out / f"{tag}.csv", "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=["setting", "label", "psnr", "ssim", "n"])
         writer.writeheader()
         writer.writerows(table)
-    print(f"\n== {args.tag} ({args.mode}) ==")
+    print(f"\n== {tag} ({args.mode}) ==")
     for r in table:
         print(f"{r['label']:>15s}  {r['psnr']:6.2f}  {r['ssim']:.4f}")
     print(f"{'avg' if args.manifest else '11-cat avg':>15s}  {summary['avg_psnr']:6.2f}  {summary['avg_ssim']:.4f}")
@@ -408,8 +495,14 @@ def main():
         for g, v in summary["regions"].items():
             print(f"{g:>22s}  " + " ".join(f"{v[k]:7.2f}" if v[k] is not None else f"{'-':>7s}"
                                           for k in ("psnr_a", "psnr_b", "psnr_edge")))
+    if args.brightness_bands:
+        print(f"\n{'brightness band':>15s}  " + "  ".join(f"{n:>21s}" for n in BRIGHTNESS_BANDS))
+        print(f"{'':>15s}  " + "  ".join(f"{'L':>5s} {'PSNR':>6s} {'high%':>8s}" for _ in BRIGHTNESS_BANDS))
+        for g, v in summary["brightness_bands"].items():
+            print(f"{TRIPLES.get(g, g):>15s}  " + "  ".join(
+                f"{v[f'illum_{n}']:5.2f} {v[f'psnr_{n}']:6.2f} {100 * v[f'share_high_{n}']:7.1f}%" for n in BRIGHTNESS_BANDS))
     print(f"params: restorer {params['restorer_M']:.1f}M + analysis {params['analysis_M']:.1f}M")
-    print(f"saved: {out / (args.tag + '.json')}")
+    print(f"saved: {out / (tag + '.json')}")
 
 
 if __name__ == "__main__":

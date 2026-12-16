@@ -5,6 +5,7 @@ model: its full-image logits are cached by scripts/cache_severity_full_condition
 so restoration gradients can never reach it.
 
 Loss:  L = L1(y_hat, y) + fft_weight * L1(|FFT(y_hat)|, |FFT(y)|) + kl_weight * KL(p_hat || q)
+           [+ fft_local_weight * fft_local_highband_l1(y_hat, y)   (arm F, default off)]
        (FFT uses norm="ortho"; default weights 1.0 and 0.01 in the Stage 3b YAML)
 Training protocol matches the DCPT reproduction: AdamW, grad clip 0.01, EMA 0.999.
 """
@@ -28,6 +29,43 @@ _ENCODER_PREFIXES = ("intro", "encoders", "downs", "middle_blks")
 def fft_amplitude_l1(output, target):
     return F.l1_loss(torch.fft.rfft2(output.float(), norm="ortho").abs(),
                      torch.fft.rfft2(target.float(), norm="ortho").abs())
+
+
+_LOCAL_FFT_CACHE = {}
+
+
+def _local_fft_buffers(patch, cutoff, device):
+    """2-D periodic Hann window (50 % overlap sums to 1) and the high-band mask r >= cutoff (cycles / px)."""
+    key = (patch, float(cutoff), str(device))
+    if key not in _LOCAL_FFT_CACHE:
+        w = torch.hann_window(patch, periodic=True, dtype=torch.float32, device=device)
+        f = torch.fft.fftfreq(patch, dtype=torch.float32, device=device)
+        radius = torch.sqrt(f[:, None] ** 2 + f[None, :] ** 2)
+        _LOCAL_FFT_CACHE[key] = (w[:, None] * w[None, :], radius >= cutoff)
+    return _LOCAL_FFT_CACHE[key]
+
+
+def fft_local_highband_l1(output, target, patch=32, cutoff=0.125):
+    """Arm F: local, phase-aware, high-band frequency loss.
+
+    Mean |FFT(w * e_patch)| over the high band (radius >= cutoff cycles / px; 1/8 = periods < 8 px, the
+    'high' band of evaluate_cdd11_full.py --error_bands), over Hann-windowed patch x patch tiles of the error
+    e = output - target with 50 % overlap (stride patch / 2). Because the FFT is linear, |FFT(out) - FFT(gt)| is
+    the complex L1 of the two spectra, so amplitude AND phase errors count (an amplitude-only loss ignores noise
+    or texture in the wrong place). The Hann window stops patch edges from leaking smooth tone errors into the
+    high band; the windows of overlapping tiles sum to 1, and a reflect pad of patch / 2 gives every crop pixel
+    the same total window weight. Computed in fp32."""
+    e = output.float() - target.float()
+    if e.shape[-2] < patch or e.shape[-1] < patch:
+        raise ValueError(f"fft_local_highband_l1: input {tuple(e.shape[-2:])} smaller than patch {patch}")
+    window, mask = _local_fft_buffers(patch, cutoff, e.device)
+    half = patch // 2
+    e = F.pad(e, (half, half, half, half), mode="reflect")
+    b, c = e.shape[:2]
+    tiles = F.unfold(e, kernel_size=patch, stride=half)                     # [B, C*p*p, L]
+    tiles = tiles.view(b, c, patch, patch, -1).permute(0, 1, 4, 2, 3)        # [B, C, L, p, p]
+    spectrum = torch.fft.fft2(tiles * window, norm="ortho")
+    return spectrum.abs()[..., mask].mean()
 
 
 @MODEL_REGISTRY.register()
@@ -72,6 +110,16 @@ class SeverityFullFinetuneModel(BaseModel):
         self.net_g.train()
         self.grad_clip = self.opt.get("grad_clip", 0)
         self.fft_weight = train.get("fft_loss_weight", 0.0)
+        # Arm F (default off): local phase-aware high-band loss, see fft_local_highband_l1
+        self.fft_local_weight = train.get("fft_local_weight", 0.0)
+        self.fft_local_patch = int(train.get("fft_local_patch", 32))
+        self.fft_local_cutoff = float(train.get("fft_local_cutoff", 0.125))
+        if self.fft_local_weight > 0:
+            if self.fft_local_patch % 2:
+                raise ValueError(f"fft_local_patch must be even (stride = patch / 2), got {self.fft_local_patch}")
+            get_root_logger().info(
+                f"Arm F local high-band FFT loss: weight {self.fft_local_weight}, patch {self.fft_local_patch}, "
+                f"stride {self.fft_local_patch // 2}, Hann, cutoff {self.fft_local_cutoff} cycles/px")
         self.kl_weight = train.get("kl_loss_weight", 0.0)
         self.condition_dropout = train.get("condition_dropout", 0.0)
         self.condition_dropout_warmup = train.get("condition_dropout_warmup", 0)
@@ -163,6 +211,10 @@ class SeverityFullFinetuneModel(BaseModel):
                 l_fft = fft_amplitude_l1(self.output, self.gt)
                 total = total + self.fft_weight * l_fft
                 loss_dict["l_fft"] = l_fft
+            if self.fft_local_weight > 0:
+                l_fft_local = fft_local_highband_l1(self.output, self.gt, self.fft_local_patch, self.fft_local_cutoff)
+                total = total + self.fft_local_weight * l_fft_local
+                loss_dict["l_fft_local"] = l_fft_local
             if condition["p_hat"] is not None:
                 p_hat, q = condition["p_hat"], condition["q"]
                 l_kl = (
