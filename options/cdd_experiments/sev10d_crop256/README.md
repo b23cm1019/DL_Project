@@ -487,6 +487,110 @@ Pairing across servers: per-image JSONs pair only if the test images are identic
 cross-server checks above). Take F+PH as the final recipe only if it beats F with a paired CI above 0; otherwise PH
 stays an appendix variant.
 
+## F+PH ablation arms: one component changed at a time (100k each; plan in `reports/F+PH component ablation plan.md`)
+
+Base = Arm F+PH (`..._localfft_photometric_500k.yml`); its `net_g_100000` is the anchor every arm pairs with. Each
+arm config (`restormer_fph_abl_<arm>_100k.yml`) is a text copy with ONE change, `total_iter: 100000` (same 750k
+cosine), its own name / root / port. Same init, seed, batch 8 x 2 (crop128: 32 x 2), data, schedule.
+
+| Component | Arm | Change | Port | Eval flags beyond F+PH's (`--photometric --map`, CutMix analyzer) | Existing runs used |
+|---|---|---|---|---|---|
+| 1 severity | `nocond` | `condition_mode: none` | 29693 | `--no_condition` | — |
+| 1 severity | `typevec` | type-only collapse + no map | 29694 | `--type_only --map_mode none` | — |
+| 1 severity | `sevvec` | no map (type + severity vector) | 29695 | `--map_mode none` | F+PH = + dense map |
+| 2 crop | `crop128` | `gt_size 128`, batch 32 x 2 (same pixels / update) | 29696 | — | F+PH = 256 |
+| 3 frequency | `fftoff` | `fft_loss_weight 0`, `fft_local_weight 0` | 29697 | — | Arm PH = + amplitude; F+PH = + local |
+| 4 CutMix | `nocutmix` | old analyzer cache, `cutmix_prob 0` | 29698 | OLD analyzer (below) | — |
+| 4 CutMix | `cutmixs3` | old analyzer cache, Stage 3 CutMix kept | 29699 | OLD analyzer (below) | F+PH = Stage 2 + 3 |
+| 5 L / SNR | — | — | — | — | Arm F = off; F+PH = on |
+
+- Code: `train.condition_collapse: type_only` (`collapse_severity` in `basicsr/models/severity_full_finetune_model.py`:
+  each type's bins -> [p_absent, (1 - p_absent) / 3 x 3], exact in log space, after CutMix mixing) and
+  `train.drop_map: true` (map logits not passed). Both default off. `nocond` / `typevec` / `sevvec` set
+  `find_unused_parameters: true` (unused condition / map modules). PH's L / SNR FiLM is applied in every arm.
+- OLD analyzer (for `nocutmix`, `cutmixs3`): cache `sev10d_v1/stage3_cdd11_restormer_enctap_logits`; eval
+  `--analysis_config options/sev10d/stage2_cdd_restormer_enctap.yml` with `Sev10D_Stage2_CDD_Restormer_EncTap/models`.
+- CPU checks (2026-12-18): every arm config builds its dataset (13,013 rows) and network and runs a forward; crops
+  128 / 256 with 16 / 32 map cells; `typevec` severity bins equal, `typevec` / `sevvec` pass no map, `nocond`
+  condition_mode none, `fftoff` both weights 0, CutMix arms on the old cache with prob 0 / 0.5. Code paths of the
+  collapse / drop (training `feed_data`) and of `--type_only` / `--no_condition` / `--map_mode none` (eval, one real
+  image end to end) were checked 2026-12-17.
+- crop128 reads 64 crops per update (4x the image loads): watch `time (data)` in the log; raise
+  `num_worker_per_gpu` if it exceeds ~0.1 s.
+
+### Run (one arm per GPU; any GPU >= 80 GB)
+
+```bash
+D=options/cdd_experiments/sev10d_crop256
+a=nocond; p=29693     # typevec 29694, sevvec 29695, crop128 29696, fftoff 29697, nocutmix 29698, cutmixs3 29699
+CUDA_VISIBLE_DEVICES=0 SEV10D_PORT=$p CONFIG=$D/restormer_fph_abl_${a}_100k.yml nohup bash slurm/sev10d/train.sh > logs/fph_abl_$a.out 2>&1 &
+```
+
+Resume: `AUTO_RESUME=1`. Old cluster: the Blackwell chain `bw_idx2` runs `cutmixs3`, `fftoff`, `crop128`.
+
+### Evaluate (full CDD-11 test, paired with the F+PH 100k anchor)
+
+```bash
+E2=/scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap_CutMix/models
+E1=/scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap/models
+X=/scratch/p26cs0003/krish/sevdcpt/experiments; FPH=$X/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_LocalFFT_Photometric
+B="--mode full --backbone restormer --num_types 10 --out_dir /scratch/p26cs0003/krish/sevdcpt/eval --map --photometric --error_bands --brightness_bands"
+NEWA="--analysis_config options/sev10d/stage2_cdd_restormer_enctap_cutmix.yml --generator $E2/net_g_latest.pth --extractor $E2/net_extractor_latest.pth"
+OLDA="--analysis_config options/sev10d/stage2_cdd_restormer_enctap.yml --generator $E1/net_g_latest.pth --extractor $E1/net_extractor_latest.pth"
+python scripts/evaluate_cdd11_full.py $B $NEWA --ckpt ${FPH}_500k/models/net_g_100000.pth --tag fph_100k                       # anchor
+python scripts/evaluate_cdd11_full.py $B $NEWA --no_condition            --ckpt ${FPH}_Abl_nocond_100k/models/net_g_100000.pth   --tag fph_abl_nocond_100k
+python scripts/evaluate_cdd11_full.py $B $NEWA --type_only --map_mode none --ckpt ${FPH}_Abl_typevec_100k/models/net_g_100000.pth --tag fph_abl_typevec_100k
+python scripts/evaluate_cdd11_full.py $B $NEWA --map_mode none           --ckpt ${FPH}_Abl_sevvec_100k/models/net_g_100000.pth   --tag fph_abl_sevvec_100k
+python scripts/evaluate_cdd11_full.py $B $NEWA --ckpt ${FPH}_Abl_crop128_100k/models/net_g_100000.pth  --tag fph_abl_crop128_100k
+python scripts/evaluate_cdd11_full.py $B $NEWA --ckpt ${FPH}_Abl_fftoff_100k/models/net_g_100000.pth   --tag fph_abl_fftoff_100k
+python scripts/evaluate_cdd11_full.py $B $OLDA --ckpt ${FPH}_Abl_nocutmix_100k/models/net_g_100000.pth --tag fph_abl_nocutmix_100k
+python scripts/evaluate_cdd11_full.py $B $OLDA --ckpt ${FPH}_Abl_cutmixs3_100k/models/net_g_100000.pth --tag fph_abl_cutmixs3_100k
+for a in nocond typevec sevvec crop128 fftoff nocutmix cutmixs3; do python scripts/paired_compare.py fph_100k fph_abl_${a}_100k; done
+```
+
+The component-specific probe sets (severity sweep, two-severity composites, illumination deciles, ...) are in the
+plan; this block is the common CDD-11 part.
+
+## Arm R-head: analyzer head trained through the frozen V3-new 500k restorer (`rhead_v3new500k_50k.yml`)
+
+- What it is: the restoration loss (L1 + 0.5 FFT amplitude) now reaches the analyzer's head. The restorer (V3-new
+  500k, EMA weights) and the analyzer trunk are frozen; a trainable copy of the Stage 2 head (levels 2-3, fc, map
+  head) runs live on the full image, as at test time. Type presence is copied exactly from the frozen head; severity
+  and its map are trainable for the types present, anchored by 0.01 x KL(routed || frozen). 4 full images x 4
+  cell-aligned 256 crops per step (16 crops, as V3-new's batch), same-scene CutMix pasted into the full image.
+  50k steps, AdamW 1e-4, cosine to 1e-6, warmup 1k. R-head - V3-new 500k (paired) = restoration-aware severity only.
+- Code: `basicsr/models/severity_rhead_model.py`, `basicsr/data/severity_rhead_dataset.py`; eval `--rhead`.
+- Timing (job 50477, A6000, 4 x 4, `restorer_chunk 8`): 3.32 s/step (trunk 0.96, heads 0.25, restorer 2.07, data
+  0.01), peak 36.1 GB; ~46 h for 50k. Memory ~= 4.1 GB + ~4 GB per crop in a restorer chunk, so the config's
+  `restorer_chunk: 16` (one restorer pass per step) needs ~68 GB: A100 80 GB / Blackwell. On a 48 GB GPU set 8.
+  16 images x 1 crop runs out of memory at 48 GB and costs 4x the analyzer: keep 4 x 4.
+- Watch in the log: `drift_sev` (mean |severity change| on present types) and `drift_map_presence` (should stay
+  ~0). At 200 warm-up steps: drift_sev 0.02, presence 0.004, kl_img 1.6e-3. If drift_sev passes ~0.2 by the 10k
+  validation, the head no longer means what its labels mean: rerun with `anchor_kl_weight: 0.1`.
+- New server needs: this config, the two code files (git pull), V3-new `net_g_500000.pth` (md5 8e946af1...,
+  214.5 MB: `.../SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_500k/models/`), the CutMix Stage 2
+  generator / extractor and the CutMix logits cache (only `manifests/train_full.jsonl` and `monitor.jsonl` are read:
+  image paths; the cached logits are not used).
+
+### Run (new server, A100 80 GB)
+
+```bash
+C=options/cdd_experiments/sev10d_crop256/rhead_v3new500k_50k.yml
+CUDA_VISIBLE_DEVICES=0 SMOKE_ITERS=100 CONFIG=$C bash slurm/sev10d/train.sh    # watch nvidia-smi: expect ~68 GB
+CUDA_VISIBLE_DEVICES=0 SEV10D_PORT=29682 CONFIG=$C nohup bash slurm/sev10d/train.sh > logs/rhead.out 2>&1 &
+```
+
+Out of memory at chunk 16: set `restorer_chunk: 8` (same gradient, about 5 % slower). Resume: `AUTO_RESUME=1`.
+
+### Evaluate (paired with V3-new 500k, same analyzer flags; `$NEW` / `$X` as in the Arm PH section)
+
+```bash
+R=$X/SevFull_RHead_V3new500k_50k/models/net_rhead_50000.pth
+V=$X/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_500k/models/net_g_500000.pth
+python scripts/evaluate_cdd11_full.py $NEW --ckpt $V --rhead $R --tag rhead_v3new500k_50k --error_bands
+python scripts/paired_compare.py rhead_v3new500k_50k v3new_a2_500k      # run V3-new 500k with $NEW first if missing
+```
+
 ## Zero-shot real haze: Dense-Haze, NH-HAZE, O-HAZE (500k checkpoints)
 
 CDD-11 haze is a smooth synthetic overlay (a 32 px oracle gain/offset fit of the hazy input already gives 44 dB), so

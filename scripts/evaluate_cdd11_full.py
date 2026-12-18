@@ -203,7 +203,7 @@ def build(args, device):
 
     full_kwargs = dict(
         adapter_dim=128,
-        condition_mode="constant" if args.constant_condition else "full",
+        condition_mode="none" if args.no_condition else ("constant" if args.constant_condition else "full"),
         use_gate=not args.no_gate, use_calibrator=not args.no_calibrator,
         logit_temperatures=args.temperatures, num_types=args.num_types,
     )
@@ -218,6 +218,10 @@ def build(args, device):
         raise ValueError("--photometric (arm PH) needs --map")
     if args.rhead and not (args.analysis_config and args.map):
         raise ValueError("--rhead (arm R-head) needs --analysis_config and --map")
+    if args.type_only and not args.analysis_config:
+        raise ValueError("--type_only needs --analysis_config (Sev10D map-head analysis)")
+    if args.no_condition and args.constant_condition:
+        raise ValueError("--no_condition and --constant_condition are exclusive")
     if args.photo_mode != "full" and not args.photometric:
         raise ValueError("--photo_mode needs --photometric")
     if args.photometric:
@@ -295,6 +299,9 @@ def build(args, device):
         extra = {}
         if args.analysis_config:
             map_logits, logits = analysis(source)
+            if args.type_only:   # ablation A1: severity bins collapsed (as train.condition_collapse: type_only)
+                from basicsr.models.severity_full_finetune_model import collapse_severity
+                map_logits, logits = collapse_severity(map_logits, bin_dim=1), collapse_severity(logits, bin_dim=-1)
             logits = logits[None]
             if args.map and args.map_mode != "none":   # none: map path off, global FiLM only
                 extra = {"map_logits": map_logits[None]}
@@ -328,6 +335,11 @@ def main():
     parser.add_argument("--no_calibrator", action="store_true")
     parser.add_argument("--no_gate", action="store_true")
     parser.add_argument("--constant_condition", action="store_true", help="evaluate the constant-condition control")
+    parser.add_argument("--no_condition", action="store_true",
+                        help="ablation A0: network built with condition_mode none (trained without conditioning)")
+    parser.add_argument("--type_only", action="store_true",
+                        help="ablation A1 / test-time probe: severity bins collapsed to [absent, present / (K - 1) ...] "
+                             "in the image and map logits (needs --analysis_config)")
     parser.add_argument("--temperatures", type=float, nargs="+", default=None, help="one per type")
     parser.add_argument("--num_types", type=int, default=4,
                         help="--mode full: 10 for the Sev10D-data ablation of Plan B (extractor + condition rows)")
@@ -437,6 +449,7 @@ def report(args, tag, number, records, params, psnr, ssim, per_image, seconds_pe
     summary = {
         "tag": tag, "passes": args.passes, "pass": number, "mode": args.mode, "ckpt": args.ckpt, "flags": {
             k: getattr(args, k) for k in ("shuffle_condition", "no_calibrator", "no_gate", "constant_condition",
+                                          "no_condition", "type_only",
                                           "temperatures", "num_types", "analysis_config", "map", "map_mode", "colour_head", "scale_matched", "photometric", "photo_mode",
                                           "tile", "tile_overlap", "tile_blend", "manifest",
                                           "brightness_bands", "rhead")},

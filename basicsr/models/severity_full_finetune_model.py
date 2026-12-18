@@ -9,6 +9,7 @@ Loss:  L = L1(y_hat, y) + fft_weight * L1(|FFT(y_hat)|, |FFT(y)|) + kl_weight * 
        (FFT uses norm="ortho"; default weights 1.0 and 0.01 in the Stage 3b YAML)
 Training protocol matches the DCPT reproduction: AdamW, grad clip 0.01, EMA 0.999.
 """
+import math
 from collections import OrderedDict, defaultdict
 
 import numpy as np
@@ -29,6 +30,22 @@ _ENCODER_PREFIXES = ("intro", "encoders", "downs", "middle_blks")
 def fft_amplitude_l1(output, target):
     return F.l1_loss(torch.fft.rfft2(output.float(), norm="ortho").abs(),
                      torch.fft.rfft2(target.float(), norm="ortho").abs())
+
+
+def collapse_severity(logits, bin_dim=-1):
+    """Ablation A1 (type-only condition): keep each type's absent / present split, remove the severity information.
+
+    Bin 0 = absent; bins 1..K-1 = severities. Returns log-probabilities [log p0, log((1 - p0) / (K - 1)) x (K - 1)]
+    along `bin_dim`, computed exactly in log space (softmax of the result gives the collapsed distribution, so the
+    calibrator / projector see a valid condition). Works for image logits [B, T, K] (bin_dim -1) and map logits
+    [B, T, K, h, w] (bin_dim 2). fp32 output."""
+    z = logits.float()
+    num_bins = z.shape[bin_dim]
+    lse = torch.logsumexp(z, dim=bin_dim, keepdim=True)
+    log_absent = z.narrow(bin_dim, 0, 1) - lse
+    log_present = torch.logsumexp(z.narrow(bin_dim, 1, num_bins - 1), dim=bin_dim, keepdim=True) - lse
+    log_each = (log_present - math.log(num_bins - 1)).expand_as(z.narrow(bin_dim, 1, num_bins - 1))
+    return torch.cat([log_absent, log_each], dim=bin_dim)
 
 
 _LOCAL_FFT_CACHE = {}
@@ -120,6 +137,14 @@ class SeverityFullFinetuneModel(BaseModel):
             get_root_logger().info(
                 f"Arm F local high-band FFT loss: weight {self.fft_local_weight}, patch {self.fft_local_patch}, "
                 f"stride {self.fft_local_patch // 2}, Hann, cutoff {self.fft_local_cutoff} cycles/px")
+        # Ablations (default off): A1 condition_collapse 'type_only' (severity bins collapsed, collapse_severity),
+        # A2 drop_map (map logits not passed: image-vector FiLM only; needs find_unused_parameters: true)
+        self.condition_collapse = train.get("condition_collapse")
+        if self.condition_collapse not in (None, "type_only"):
+            raise ValueError(f"condition_collapse must be null or 'type_only', got {self.condition_collapse!r}")
+        self.drop_map = bool(train.get("drop_map", False))
+        if self.condition_collapse or self.drop_map:
+            get_root_logger().info(f"Ablation: condition_collapse={self.condition_collapse} drop_map={self.drop_map}")
         self.kl_weight = train.get("kl_loss_weight", 0.0)
         self.condition_dropout = train.get("condition_dropout", 0.0)
         self.condition_dropout_warmup = train.get("condition_dropout_warmup", 0)
@@ -174,6 +199,12 @@ class SeverityFullFinetuneModel(BaseModel):
         # P1 (dataset image_stats: true): full-image colour statistics; absent otherwise (no-op)
         self.image_stats = data["image_stats"].to(self.device, non_blocking=True) if "image_stats" in data else None
         self.settings = data.get("setting")
+        if self.drop_map:
+            self.map_logits = None
+        if self.condition_collapse == "type_only":
+            self.logits = collapse_severity(self.logits, bin_dim=-1)
+            if self.map_logits is not None:
+                self.map_logits = collapse_severity(self.map_logits, bin_dim=2)
 
     def _map_kwargs(self):
         """Optional extra network inputs: S1's map logits, P1's full-image colour statistics."""
