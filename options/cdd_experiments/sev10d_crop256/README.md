@@ -528,6 +528,40 @@ CUDA_VISIBLE_DEVICES=0 SEV10D_PORT=$p CONFIG=$D/restormer_fph_abl_${a}_100k.yml 
 
 Resume: `AUTO_RESUME=1`. Old cluster: the Blackwell chain `bw_idx2` runs `cutmixs3`, `fftoff`, `crop128`.
 
+### Continue nocond from 100k to 500k (no-analyzer control at the full budget)
+
+`restormer_fph_abl_nocond_to500k.yml` = the nocond arm with `total_iter: 500000` (same folder, same 750k cosine), so
+F+PH 500k - nocond 500k = the analyzer condition at the full budget. The script waits for the 100k run to end, checks
+`100000.state`, then resumes; it refuses to run if that state is missing (a plain start would restart from 0).
+Start it any time, on the GPU nocond uses, with the training environment active and `SEV10D_REMAP` exported.
+Needs about 7 GB (16 more checkpoints + states). At 1.09 s/it: 400k iterations = about 5 days.
+
+```bash
+cat > ~/nocond_500k.sh <<'EOF'
+set -u
+ROOT=$(python -c "import sys; sys.path.insert(0, '.'); from sev10d.pack import remap; print(remap('/scratch/p26cs0003/krish/sevdcpt/experiments'))")
+E=$ROOT/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_LocalFFT_Photometric_Abl_nocond_100k
+echo "experiment: $E"
+while pgrep -u "$USER" -f "severity_train.py -opt [^ ]*fph_abl_nocond" > /dev/null; do sleep 60; done
+for i in 100000; do [[ -f $E/training_states/$i.state && -f $E/models/net_g_$i.pth ]] || { echo "STOP: no $i state / weights in $E"; exit 1; }; done
+echo "$(date) resuming nocond"
+AUTO_RESUME=1 SEV10D_PORT=29693 CONFIG=options/cdd_experiments/sev10d_crop256/restormer_fph_abl_nocond_to500k.yml bash slurm/sev10d/train.sh
+EOF
+mkdir -p logs
+CUDA_VISIBLE_DEVICES=0 nohup bash ~/nocond_500k.sh > logs/fph_abl_nocond_to500k.out 2>&1 &
+```
+
+Check after it resumes: `grep -E "Resuming|Start training" logs/fph_abl_nocond_to500k.out` must say `iter: 100000`. If the run
+stops later, start the same script again: it continues from the latest state.
+
+Evaluate (`$B`, `$NEWA`, `$FPH` from the next section):
+
+```bash
+python scripts/evaluate_cdd11_full.py $B $NEWA --no_condition --ckpt ${FPH}_Abl_nocond_100k/models/net_g_500000.pth --tag fph_abl_nocond_500k
+python scripts/evaluate_cdd11_full.py $B $NEWA --ckpt ${FPH}_500k/models/net_g_500000.pth --tag fph_500k
+python scripts/paired_compare.py fph_500k fph_abl_nocond_500k
+```
+
 ### Evaluate (full CDD-11 test, paired with the F+PH 100k anchor)
 
 ```bash
