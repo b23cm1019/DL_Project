@@ -1,0 +1,100 @@
+# ARM F ABLATION 'sevvec' (2026-12-28). Text copy of restormer_s1_enctap_map_c256b16_fft05_cutmix_newanalyzer_localfft_500k.yml
+# (Arm F, the final method) with ONE component change:
+#   * train.drop_map true (type + severity, image vector). Runs to 500k: net_g_100000 pairs with the 100k arms, net_g_500000 with Arm F 500k
+# plus, for every arm: total_iter 500000 on the SAME 750k cosine (pairs per image with Arm F net_g_100000), resume_state null,
+# name / experiments_root / port. Same init (EncTap Stage 2 net_g), seed, losses, CutMix and schedule otherwise.
+# Runs on: Blackwell A.
+# Eval: scripts/evaluate_cdd11_full.py --mode full --backbone restormer --num_types 10 --map --map_mode none --analysis_config options/sev10d/stage2_cdd_restormer_enctap_cutmix.yml + CutMix Stage 2 net_g/net_extractor_latest
+name: SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_LocalFFT_Abl_sevvec_500k
+model_type: SeverityFullFinetuneModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+find_unused_parameters: true
+
+datasets:
+  train:
+    name: cdd11_full_train
+    type: SeverityMapConditionedPairedDataset
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/stage3_cdd11_restormer_enctap_cutmix_logits/manifests/train_full.jsonl
+    gt_size: 256                       # was 128 (S1); map window = 32 x 32 cells of the cached full map
+    use_hflip: true
+    use_rot: true
+    cutmix_prob: 0.5                   # V3 only; share of crops that get a pasted box
+    cutmix_scene: same                 # same = another setting of the same scene (GT unchanged); cross = ablation
+    cutmix_area: [0.15, 0.6]           # pasted box area as a fraction of the crop
+  val:
+    name: cdd11_monitor_train_split
+    type: SeverityMapConditionedPairedDataset
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/stage3_cdd11_restormer_enctap_cutmix_logits/manifests/monitor.jsonl
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 8
+  batch_size_per_gpu: 16               # 16 x 1 on the 96 GB Blackwell (V3 on the A100: 8 x 2, exact equivalent)
+  dataset_enlarge_ratio: 1
+  pin_memory: true
+  persistent_workers: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: SeverityConditionedMapRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+  num_types: 10
+  num_bins: 4
+  adapter_dim: 128
+  condition_mode: full
+  use_gate: true
+  use_calibrator: true
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/sevdcpt/experiments/SevFull_PlanB_Restormer_S1_EncTapMap_C256B16_FFT05_CutMix_NewAnalyzer_LocalFFT_Abl_sevvec_500k
+  # EncTap Stage 2 (FeatureTapRestormer): identical parameter names; the condition modules start as identity.
+  pretrain_network_g: /scratch/p26cs0003/krish/experiments/Sev10D_Stage2_CDD_Restormer_EncTap/models/net_g_latest.pth
+  param_key_g: params
+  strict_load_g: false
+  resume_state: null
+
+grad_clip: 0.01
+train:
+  accumulation_steps: 1
+  amp: bf16
+  fused_layernorm: true
+  compile: true             # set false if compilation fails; the rest still applies
+  ema_decay: 0.999
+  encoder_prefixes: [patch_embed, encoder_level1, down1_2, encoder_level2, down2_3, encoder_level3, down3_4, latent]
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  condition_lr_mult: 1.0
+  encoder_lr_mult: 1.0
+  scheduler: {type: CosineAnnealingRestartLR, periods: [750000], restart_weights: [1], eta_min: 1.0e-6}
+  total_iter: 500000
+  warmup_iter: -1
+  fft_loss_weight: 0.5               # V2 only; see header
+  fft_local_weight: 1.0              # arm F: gradient 0.38x L1 (measured, README "Arm F")
+  fft_local_patch: 32
+  fft_local_cutoff: 0.125            # cycles / px: periods < 8 px
+  kl_loss_weight: 0.01
+  condition_dropout: 0.0
+  condition_dropout_warmup: 0
+  drop_map: true
+val: {val_freq: 25000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 25000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29703}
