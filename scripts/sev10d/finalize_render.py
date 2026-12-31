@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--root", type=Path, default=Path("/scratch/p26cs0003/krish/sev10d_v1"))
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--card", default=None, help="dataset-card text (v2 per-benchmark corpora); default: the v1 card")
     args = parser.parse_args()
     report = {"schema": "sev10d_render_audit_v1", "splits": {}}
     scenes = {}
@@ -75,6 +76,10 @@ def main():
     (args.root / "data/reports").mkdir(parents=True, exist_ok=True)
     (args.root / "data/reports/render_audit.json").write_text(json.dumps(report, indent=2) + "\n")
     card = args.root / "DATASET_CARD.md"
+    if args.card:
+        card.write_text(args.card.rstrip() + "\n\n" + f"Counts: {json.dumps({s: v['records'] for s, v in report['splits'].items()})}.\n")
+        print(json.dumps(report, indent=2))
+        return
     card.write_text(
         "# Sev10D synthetic corpus v1\n\n"
         "Stream B of the Sev10D Stage-1/2 training data: clean scenes from standard restoration datasets "

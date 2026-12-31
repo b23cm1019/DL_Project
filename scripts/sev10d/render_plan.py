@@ -31,13 +31,15 @@ def main():
     parser.add_argument("--num-shards", type=int, required=True)
     parser.add_argument("--limit", type=int, default=0, help="pilot: render only the first N rows of the shard")
     parser.add_argument("--out-subdir", default="data", help="pilot runs use a separate subdir")
+    parser.add_argument("--assets", type=Path, default=None, help="assets dir (default <root>/assets; v2 corpora reuse v1's)")
     args = parser.parse_args()
     cfg = yaml.safe_load(args.bins.open())
     assets = {}
-    for line in (args.root / "assets/source_assets.jsonl").open():
+    adir = args.assets or args.root / "assets"
+    for line in (adir / "source_assets.jsonl").open():
         rec = json.loads(line)
         assets[rec["scene_id"]] = rec
-    bank = SnowMaskBank(args.root / "assets")
+    bank = SnowMaskBank(adir)
     data = args.root / args.out_subdir
     for split in args.split or ["train", "val"]:
         rows = [json.loads(l) for l in (args.root / "plans" / f"{split}.jsonl").open()]

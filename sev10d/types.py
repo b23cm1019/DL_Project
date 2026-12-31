@@ -38,12 +38,17 @@ def valid(mix):
     return not any(pair <= mix for pair in EXCLUSIVE)
 
 
-def all_mixes():
-    """The 141 valid compositions, each as a tuple in RENDER_ORDER."""
+def all_mixes(types=None):
+    """The 141 valid compositions, each as a tuple in RENDER_ORDER; with `types`, only mixes of those types."""
+    pool = MIXABLE if types is None else tuple(t for t in MIXABLE if t in types)
     mixes = [tuple(t for t in RENDER_ORDER if t in combo)
-             for k in range(1, K_MAX + 1) for combo in itertools.combinations(MIXABLE, k) if valid(combo)]
-    mixes += [(t,) for t in SINGLE_ONLY]
+             for k in range(1, K_MAX + 1) for combo in itertools.combinations(pool, k) if valid(combo)]
+    mixes += [(t,) for t in SINGLE_ONLY if types is None or t in types]
     return mixes
+
+
+# Per-benchmark Stage 1 / Stream B: each benchmark's analyzer only ever sees that benchmark's degradation types.
+BENCHMARK_TYPES = {"aio3d": ("haze", "rain", "noise"), "aio5d": ("low", "haze", "rain", "noise", "motion")}
 
 
 def mix_name(mix):

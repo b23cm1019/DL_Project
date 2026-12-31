@@ -7,6 +7,10 @@
 * severity: k <= 3 cycles uniformly over all 3^k joint states; k >= 4 draws bins independently
   with at most SEVERE_CAP_MAX types at bin 3; mosaic is presence-only (bin 1)
 * label_mask: a type is unknown only when it is NOT applied and the scene lists it in absent_unknown
+Per-benchmark v2 corpora (3D / 5D rebuild): --types aio3d|aio5d keeps only mixes of that benchmark's types,
+--datasets keeps only scenes of the benchmark's own training sources, per-k shares are renormalised over the k that
+exist, and --max-mix-per-scene > 1 lets a scene get the same mix more than once (different severities / seeds),
+which a 7-mix universe needs. Defaults reproduce the v1 plan exactly.
 """
 import argparse
 import hashlib
@@ -21,7 +25,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from sev10d.types import (TYPES, K_SHARES, SEVERE_CAP_K, SEVERE_CAP_MAX, PRESENCE_ONLY,  # noqa: E402
-                          all_mixes, mix_name)
+                          BENCHMARK_TYPES, all_mixes, mix_name)
 
 
 def split_counts(total, keys, weights=None):
@@ -34,26 +38,31 @@ def split_counts(total, keys, weights=None):
     return dict(zip(keys, base))
 
 
-def assign(scenes, mixes, counts, caps, rng):
+def assign(scenes, mixes, counts, caps, rng, max_rep=1):
     loads = np.zeros(len(scenes), np.int64)
     cap = np.array([caps[s["tier"]] for s in scenes])
     allowed = [set(s["allowed"]) for s in scenes]
-    has = [set() for _ in scenes]
+    has = [Counter() for _ in scenes]
     eligible = {m: np.array([i for i, a in enumerate(allowed) if set(m) <= a], np.int64) for m in mixes}
     rows = []
     for m in sorted(mixes, key=lambda m: (len(eligible[m]) / max(counts[m], 1), mix_name(m))):
         need = counts[m]
         if need == 0:
             continue
-        cand = np.array([i for i in eligible[m] if loads[i] < cap[i] and m not in has[i]], np.int64)
-        if len(cand) < need:
+        cand = np.array([i for i in eligible[m] if loads[i] < cap[i] and has[i][m] < max_rep], np.int64)
+        if len(cand) < need and max_rep == 1:
             raise RuntimeError(f"infeasible: mix {mix_name(m)} needs {need}, only {len(cand)} free eligible scenes")
-        key = loads[cand] + rng.random(len(cand))
-        chosen = cand[np.argpartition(key, need - 1)[:need]]
-        for i in chosen:
-            loads[i] += 1
-            has[i].add(m)
-            rows.append((int(i), m))
+        while need > 0:                                  # max_rep > 1: several rounds over the eligible scenes
+            cand = np.array([i for i in eligible[m] if loads[i] < cap[i] and has[i][m] < max_rep], np.int64)
+            take = min(need, len(cand))
+            if take == 0:
+                raise RuntimeError(f"infeasible: mix {mix_name(m)} still needs {need}")
+            key = loads[cand] + rng.random(len(cand))
+            for i in cand[np.argpartition(key, take - 1)[:take]]:
+                loads[i] += 1
+                has[i][m] += 1
+                rows.append((int(i), m))
+            need -= take
     return rows, loads
 
 
@@ -90,28 +99,46 @@ def main():
     parser.add_argument("--val-cap-hq", type=int, default=15)
     parser.add_argument("--val-cap-web", type=int, default=3)
     parser.add_argument("--seed", type=int, default=20261201)
+    parser.add_argument("--types", choices=sorted(BENCHMARK_TYPES), default=None, help="per-benchmark type universe")
+    parser.add_argument("--datasets", default=None, help="comma list: keep only scenes of these source datasets")
+    parser.add_argument("--sources", type=Path, default=None, help="default <root>/sources/sources_v1.jsonl")
+    parser.add_argument("--max-mix-per-scene", type=int, default=1)
+    parser.add_argument("--exclude", type=Path, default=None,
+                        help="held-out json (aio/heldout_v2.json): its clean images never become scenes")
     args = parser.parse_args()
+    args.sources = args.sources or args.root / "sources/sources_v1.jsonl"
     plans = args.root / "plans"
     if (plans / "summary.json").exists():
         raise FileExistsError("plan exists; plans are frozen provenance")
     plans.mkdir(parents=True, exist_ok=True)
-    sources = [json.loads(l) for l in (args.root / "sources/sources_v1.jsonl").open()]
-    mixes = all_mixes()
+    sources = [json.loads(l) for l in args.sources.open()]
+    if args.datasets:
+        keep = set(args.datasets.split(","))
+        sources = [s for s in sources if s["dataset"] in keep]
+    excluded = 0
+    if args.exclude:
+        held = {q for v in json.loads(args.exclude.read_text())["gt_paths"].values() for q in v}
+        excluded = sum(s["path"] in held for s in sources)
+        sources = [s for s in sources if s["path"] not in held]
+    mixes = all_mixes(BENCHMARK_TYPES[args.types] if args.types else None)
     by_k = defaultdict(list)
     for m in mixes:
         by_k[len(m)].append(m)
-    summary = {"schema": "sev10d_plan_v1", "seed": args.seed, "k_shares": K_SHARES,
+    k_shares = {k: K_SHARES[k] for k in sorted(K_SHARES) if k in by_k}
+    summary = {"schema": "sev10d_plan_v1", "seed": args.seed, "k_shares": k_shares,
+               "benchmark_types": args.types, "datasets": args.datasets, "max_mix_per_scene": args.max_mix_per_scene,
+               "excluded_heldout_scenes": excluded,
                "caps": {"train": {"HQ": args.cap_hq, "web": args.cap_web},
                         "val": {"HQ": args.val_cap_hq, "web": args.val_cap_web}}, "splits": {}}
     for split, total in (("train", args.train), ("val", args.val)):
         scenes = [s for s in sources if s["split"] == split]
-        k_tot = split_counts(total, sorted(K_SHARES), [K_SHARES[k] for k in sorted(K_SHARES)])
+        k_tot = split_counts(total, sorted(k_shares), [k_shares[k] for k in sorted(k_shares)])
         counts = {}
         for k, mk in by_k.items():
             counts.update(split_counts(k_tot[k], sorted(mk, key=mix_name)))
         rng = np.random.default_rng(int(hashlib.sha256(f"{args.seed}|{split}".encode()).hexdigest()[:15], 16))
         caps = summary["caps"][split]
-        assigned, loads = assign(scenes, mixes, counts, caps, rng)
+        assigned, loads = assign(scenes, mixes, counts, caps, rng, args.max_mix_per_scene)
         rows = [{"scene": scenes[i], "mix": m} for i, m in assigned]
         groups = defaultdict(list)
         for r in rows:
@@ -143,7 +170,8 @@ def main():
         assert sum(comp.values()) == total, split
         assert all(comp[mix_name(m)] == counts[m] for m in mixes), "per-mix counts"
         assert all(set(r["active_degradations"]) <= allowed[r["scene_id"]] for r in written), "eligibility"
-        assert len({(r["scene_id"], r["composition"]) for r in written}) == len(written), "repeat mix on scene"
+        assert max(Counter((r["scene_id"], r["composition"]) for r in written).values()) <= args.max_mix_per_scene, \
+            "repeat mix on scene"
         marg = Counter(t for r in written for t in r["active_degradations"])
         tiers = defaultdict(list)
         for i, s in enumerate(scenes):
@@ -160,7 +188,7 @@ def main():
     va = {json.loads(l)["scene_id"] for l in (plans / "val.jsonl").open()}
     assert not tr & va, "train/val scene overlap"
     summary["source_disjoint"] = True
-    summary["sources_sha256"] = hashlib.sha256((args.root / "sources/sources_v1.jsonl").read_bytes()).hexdigest()
+    summary["sources_sha256"] = hashlib.sha256(args.sources.read_bytes()).hexdigest()
     (plans / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
 

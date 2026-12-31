@@ -7,7 +7,8 @@ the image used in training), and stores only the maps:
   <root>/data/maps/packs/<split>_<shard>.pack        zlib(uint8 [5, ceil(H/8), ceil(W/8)]) blobs
   <root>/data/maps/parts/<split>.part_<shard>.jsonl  {plan_id, map_pack, map_offset, map_nbytes, map_shape}
 --finalize merges the parts into <root>/data/maps/<split>.jsonl and writes maps_audit.json.
-Channel order = sev10d.ops.SPATIAL_TYPES (low, haze, rain, snow, inpaint); value = round(255 * strength).
+Channel order = sev10d.ops.spatial_types(bins): v1 (low, haze, rain, snow, inpaint), v2 corpora (bins with motion
+model 'camera') add motion; map_edges.json records the order as `channels`. Value = round(255 * strength).
 The frozen image manifests are never modified.
 """
 import argparse
@@ -38,10 +39,12 @@ def render_shard(args, cfg, split):
         print(json.dumps({"split": split, "shard": args.shard_index, "status": "complete, skipped"}), flush=True)
         return
     assets = {}
-    for line in (root / "assets/source_assets.jsonl").open():
+    adir = args.assets or root / "assets"
+    for line in (adir / "source_assets.jsonl").open():
         rec = json.loads(line)
         assets[rec["scene_id"]] = rec
-    bank = SnowMaskBank(root / "assets")
+    bank = SnowMaskBank(adir)
+    channels = ops.spatial_types(cfg)
     rows = [json.loads(l) for l in (root / "data/manifests" / f"{split}.jsonl").open()]
     rows = [r for n, r in enumerate(rows) if n % args.num_shards == args.shard_index]
     rows.sort(key=lambda r: (r["scene_id"], r["plan_id"]))
@@ -61,7 +64,7 @@ def render_shard(args, cfg, split):
         stored = np.round(reader.read([row["image_pack"], row["image_offset"], row["image_nbytes"]]) * 255.0)
         if not np.array_equal(ops.to_uint8(image), stored.astype(np.uint8)):
             raise AssertionError(f"re-render differs from stored image: {row['plan_id']}")
-        cells = ops.cell_maps(maps, image.shape)
+        cells = ops.cell_maps(maps, image.shape, channels)
         offset, nbytes = writer.add_bytes(zlib.compress(cells.tobytes(), 6))
         records.append({"plan_id": row["plan_id"], "map_pack": str(pack_path.resolve()), "map_offset": offset,
                         "map_nbytes": nbytes, "map_shape": list(cells.shape)})
@@ -76,9 +79,9 @@ def render_shard(args, cfg, split):
     os.replace(tmp, part)
 
 
-def finalize(args):
+def finalize(args, channels):
     out = args.root / args.out_subdir
-    audit = {"schema": "sev10d_maps_v1", "channels": list(ops.SPATIAL_TYPES), "cell": ops.MAP_CELL,
+    audit = {"schema": "sev10d_maps_v1", "channels": list(channels), "cell": ops.MAP_CELL,
              "pixel_identical_rerender": True, "splits": {}}
     reader = PackReader()
     for split in ("train", "val"):
@@ -100,19 +103,19 @@ def finalize(args):
             r = recs[p]
             arr = np.frombuffer(zlib.decompress(reader.read_bytes(r["map_pack"], r["map_offset"], r["map_nbytes"])),
                                 np.uint8).reshape(r["map_shape"])
-            for i, t in enumerate(ops.SPATIAL_TYPES):
+            for i, t in enumerate(channels):
                 if arr[i].any():
                     cover[t].append(float((arr[i] >= 0.06 * 255).mean()))
         audit["splits"][split] = {"records": len(plan_ids),
                                   "mean_cell_coverage_when_active": {t: round(float(np.mean(v)), 4)
                                                                      for t, v in cover.items()}}
-    audit["local_bins"] = local_bin_edges(args, reader)
+    audit["local_bins"] = local_bin_edges(args, reader, channels)
     (out / "map_edges.json").write_text(json.dumps(audit["local_bins"], indent=2) + "\n")
     (out / "maps_audit.json").write_text(json.dumps(audit, indent=2) + "\n")
     print(json.dumps(audit, indent=2))
 
 
-def local_bin_edges(args, reader, presence=0.06, sample=4000):
+def local_bin_edges(args, reader, channels, presence=0.06, sample=4000):
     """Local severity scale from TRAIN maps: for each spatial type, the median visible strength of
     present cells in images of global bin 1 / 2 / 3; local edges are the midpoints. A present cell's
     local bin is 1 / 2 / 3 below / between / above the edges. Types whose medians are not strictly
@@ -125,14 +128,16 @@ def local_bin_edges(args, reader, presence=0.06, sample=4000):
         r = maps[m["plan_id"]]
         arr = np.frombuffer(zlib.decompress(reader.read_bytes(r["map_pack"], r["map_offset"], r["map_nbytes"])),
                             np.uint8).reshape(r["map_shape"]).astype(np.float32) / 255.0
-        for i, t in enumerate(ops.SPATIAL_TYPES):
+        for i, t in enumerate(channels):
             b = m["severity_bins"][TYPES.index(t)]
             if b > 0:
                 cells = arr[i][arr[i] >= presence]
                 if cells.size:
                     vals[t][b].append(float(np.median(cells)))
     edges = {"presence_lo": 0.02, "presence_hi": presence, "types": {}}
-    for t in ops.SPATIAL_TYPES:
+    if tuple(channels) != ops.SPATIAL_TYPES:                 # v1 edges files stay byte-identical
+        edges["channels"] = list(channels)
+    for t in channels:
         med = [float(np.median(vals[t][b])) if vals[t][b] else None for b in (1, 2, 3)]
         ok = t != "inpaint" and None not in med and med[0] < med[1] < med[2]
         edges["types"][t] = {"median_strength_by_global_bin": med, "mode": "local" if ok else "global",
@@ -150,12 +155,13 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="pilot: first N rows of the shard")
     parser.add_argument("--out-subdir", default="data/maps")
     parser.add_argument("--finalize", action="store_true")
+    parser.add_argument("--assets", type=Path, default=None, help="assets dir (default <root>/assets; v2 corpora reuse v1's)")
     args = parser.parse_args()
-    if args.finalize:
-        finalize(args)
-        return
     bins = args.bins or args.root / "calibration/severity_bins_v1_calibrated.yml"
     cfg = yaml.safe_load(bins.open())
+    if args.finalize:
+        finalize(args, ops.spatial_types(cfg))
+        return
     for split in args.split or ["train", "val"]:
         render_shard(args, cfg, split)
 

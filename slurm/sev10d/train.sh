@@ -85,7 +85,7 @@ import sys, yaml
 from pathlib import Path
 opt = yaml.safe_load(open(sys.argv[1]))
 need = [v for d in opt.get("datasets", {}).values() for k, v in d.items()
-        if k in ("manifest", "map_manifest", "map_edges") and v]
+        if k in ("manifest", "map_manifest", "map_edges", "field_manifest") and v]
 need += [v for k, v in opt.get("path", {}).items() if k.startswith("pretrain_network") and v]
 missing = [p for p in need if not Path(p).is_file()]
 if missing:

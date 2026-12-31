@@ -1,0 +1,131 @@
+# STAGE 2 v2 FOR THE 3D BENCHMARK (3D / 5D rebuild, 2026-12-30). Text copy of stage2_3d_restormer_enctap.yml with ONLY:
+#   * init from Sev10D_Stage1_Restormer_EncTap_AIO3Dv2 (the per-benchmark Stage 1)
+#   * train_b / val_b replay -> the per-benchmark Stream B corpus /scratch/p24cs0203/sev10d_aio_v2/aio3d (no include_datasets)
+#   * name / experiments_root / port
+# STAGE 2 FOR THE 3D BENCHMARK (noise, rain, haze). Copy of options/sev10d/stage2_cdd_restormer_enctap_cutmix.yml
+# (encoder + latent + head train, decoder frozen, 50k updates, 8 x 2, fp32) with ONLY:
+#   * the CDD-11 stream replaced by the 3D training set (stream A: image-level presence of the row's type; every other
+#     type is a known "absent" except those listed in STREAM_A_UNKNOWN, e.g. JPEG / sensor noise in web photos);
+#     batches stay 4 benchmark + 4 replay, uniform over the 3 types. Noise: sigma 15 / 25 / 50, uint8, as in AdaIR
+#   * no same-scene CutMix (the benchmark has one degradation per image)
+#   * train_b / val_b: include_datasets [bsd400, wed, ots], as in Stage 1
+#   * init from the restricted Stage 1, name / experiments_root / port; no cache_out (cache with cache_logits.py, README)
+# Severity still comes from the Stream B replay only; benchmark rows carry presence labels, never invented severities.
+name: Sev10D_Stage2_AIO3D_Restormer_EncTap_v2
+model_type: Sev10DAdaptModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+analysis_tap: encoder      # encoder levels 1/2/3 + latent (cheaper analysis copy)
+find_unused_parameters: false
+trainable_parameter_prefixes: [patch_embed, encoder_level1, down1_2, encoder_level2, down2_3, encoder_level3, down3_4, latent]   # frozen before the DDP wrap
+
+datasets:
+  train_a:
+    name: aio_3d_type_adaptation
+    type: Sev10DDataset
+    stream: A
+    phase: train
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/aio/train_3d_dev.jsonl   # held-out images removed (aio/heldout_v2.json)
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+    return_map: true
+  train_b:
+    name: sev10d_streamB_replay
+    type: Sev10DDataset
+    stream: B
+    phase: train
+    manifest: /scratch/p24cs0203/sev10d_aio_v2/aio3d/data/manifests/train.jsonl
+    map_manifest: /scratch/p24cs0203/sev10d_aio_v2/aio3d/data/maps/train.jsonl
+    map_edges: /scratch/p24cs0203/sev10d_aio_v2/aio3d/data/maps/map_edges.json
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  val_a:
+    name: aio_3d_type_monitor        # 20 TRAINING images per setting (never the test sets)
+    type: Sev10DDataset
+    stream: A
+    phase: val
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/aio/monitor_3d.jsonl
+    return_map: true
+  val_b:
+    name: sev10d_streamB_val
+    type: Sev10DDataset
+    stream: B
+    phase: val
+    manifest: /scratch/p24cs0203/sev10d_aio_v2/aio3d/data/manifests/val.jsonl
+    map_manifest: /scratch/p24cs0203/sev10d_aio_v2/aio3d/data/maps/val.jsonl
+    map_edges: /scratch/p24cs0203/sev10d_aio_v2/aio3d/data/maps/map_edges.json
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 12
+  batch_size_per_gpu: 8
+  dataset_enlarge_ratio: 1
+  sampler_type: stream_mixed
+  persistent_workers: true   # workers survive epoch boundaries (no respawn / prefetch refill)
+  stream_per_batch: {A: 4, B: 4}
+  pin_memory: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: FeatureTapRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+network_extractor:
+  type: DecoderTapSeverityHead
+  feature_dims: [48, 96, 192, 384]   # encoder levels 1, 2, 3 + latent, fine -> coarse
+  map_level: last                    # the latent level is already H/8
+  width: 64
+  bottleneck_mult: 1.0
+  num_res_blocks: 2
+  last_stage: false
+  num_types: 10
+  num_bins: 4
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/experiments/Sev10D_Stage2_AIO3D_Restormer_EncTap_v2
+  pretrain_network_g: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_EncTap_AIO3Dv2/models/net_g_latest.pth
+  pretrain_network_extractor: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_EncTap_AIO3Dv2/models/net_extractor_latest.pth
+  param_key_g: params
+  param_key_extractor: params
+  strict_load_g: true
+  strict_load_extractor: true
+  resume_state: null
+
+train:
+  fused_layernorm: true      # speed only: one F.layer_norm kernel, same math as Restormer's LayerNorm
+  accumulation_steps: 2
+  optim_g: {type: AdamW, lr: 3.0e-5, weight_decay: 0, betas: [0.9, 0.999]}
+  optim_extractor: {type: AdamW, lr: 1.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  scheduler: {type: CosineAnnealingRestartLR, periods: [50000], restart_weights: [1], eta_min: 1.0e-6}
+  total_iter: 50000
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+  identity_loss_weight: 1.0
+  replay_severity_loss_weight: 1.0
+  type_loss_weight: 1.0
+  dense_loss_weight: 1.0
+  weak_map_loss_weight: 0.25
+  presence_only_types: [8]
+val: {val_freq: 10000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 10000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29783}
