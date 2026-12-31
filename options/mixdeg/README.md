@@ -339,13 +339,77 @@ The nocond row also takes `$A1`: the evaluator always runs the analyzer for this
 
 | Item | Size | Source |
 |---|---|---|
-| Sev10D v1 `sources/sources_v1.jsonl`, `assets/` (clean / light / depth packs, snow-mask bank), `calibration/` | ~12 GB | from us (the same files already sent to the new server) |
+| Sev10D v1 `sources/sources_v1.jsonl`, `assets/` (clean / light / depth packs, snow-mask bank), `calibration/severity_bins_v1_calibrated.yml` | ~12 GB | copy from our cluster: section 8.1 |
 | DIV2K-valid HR (0801–0900) | ~0.4 GB | https://data.vision.ee.ethz.ch/cvl/DIV2K/ (`DIV2K_valid_HR.zip`) |
 | Urban100 HR | ~0.1 GB | any standard SR benchmark mirror (e.g. the Huang et al. 2015 release) |
 | MiDaS DPT_Large weights | 1.3 GB | torch.hub downloads them in step 7.3 |
 | repo, branch `baselines-mixdeg` | – | GitHub |
 
 DIV2K-train, Flickr2K and Snow100K are **not** needed as raw downloads. The training renders read the clean images and snow masks from the v1 asset packs.
+
+### 8.1 Getting the Sev10D v1 files onto your server
+
+These files are not on GitHub. Copy them from our cluster with `rsync` over SSH:
+
+- **`<user>`:** the cluster user name;
+- **`<cluster address>`:** the cluster login address (SSH port 22);
+- **`<src>`:** the cluster folder that holds `sev10d_v1`.
+
+All three, and the password, are sent to you separately. Do not write the password into any file or script.
+
+Set the three values once in your shell:
+
+```bash
+U=<user>; H=<cluster address>; SRC=<src>
+```
+
+**First check that your server can reach our cluster.** The address is on the institute network, so it works only from a machine on that network or on the institute VPN.
+
+```bash
+ssh $U@$H "ls -l $SRC/sev10d_v1/assets/"
+```
+
+Read the result:
+
+- **It asks for the password and then lists the pack files:** you can copy. Go on to the next block.
+- **It times out or the connection is refused:** your server cannot reach the cluster. Stop and tell us; we will send the files another way.
+
+**Copy the files.** The command keeps the folder layout and asks for the password. If the connection drops, run it again and it continues.
+
+```bash
+DEST=<folder on your server>        # the files land in $DEST/sev10d_v1/...
+rsync -avR --partial --progress \
+  $U@$H:$SRC/./sev10d_v1/sources/sources_v1.jsonl \
+  $U@$H:$SRC/./sev10d_v1/assets \
+  $U@$H:$SRC/./sev10d_v1/calibration/severity_bins_v1_calibrated.yml \
+  $DEST/
+```
+
+The parts of the command:
+
+- **`-a`:** copy recursively, keeping sizes and dates.
+- **`-v` / `--progress`:** show each file and its speed.
+- **`-R` with `/./`:** recreate the path after `/./`, so the files land in `$DEST/sev10d_v1/...`.
+- **`--partial`:** a broken transfer resumes instead of restarting. This matters for `clean.pack`, which is 8.5 GB.
+
+**Check the copy.** `rsync` already verifies a checksum for every file. Also compare the byte sizes:
+
+```bash
+ls -l $DEST/sev10d_v1/assets/ $DEST/sev10d_v1/sources/ $DEST/sev10d_v1/calibration/
+```
+
+| File | Bytes |
+|---|---|
+| `assets/clean.pack` | 8492761521 |
+| `assets/light.pack` | 1618990350 |
+| `assets/snow.pack` | 1288045626 |
+| `assets/depth.pack` | 629625443 |
+| `assets/source_assets.jsonl` | 6118025 |
+| `assets/snow_masks.jsonl` | 1302210 |
+| `sources/sources_v1.jsonl` | 6095652 |
+| `calibration/severity_bins_v1_calibrated.yml` | 2007 |
+
+**Set the path in step 7.0.** Set `V1=$DEST/sev10d_v1` and keep the folder name `sev10d_v1`. The `SEV10D_REMAP` line in 7.0 maps our cluster's paths, which are stored inside `source_assets.jsonl`, to `$(dirname $V1)`. The packs then resolve on your server without edits.
 
 **Disk:**
 
