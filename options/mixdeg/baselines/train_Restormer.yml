@@ -1,0 +1,74 @@
+# MIXED-DEGRADATION BASELINE: Restormer (Zamir et al., CVPR 2022) trained from scratch on the shared rendered data.
+# Shared protocol (all methods, options/mixdeg/README.md): manifests/train.jsonl, 100k updates, 16 x 256 crops,
+# EMA 0.999, bf16 autocast, final checkpoint only, scripts/mixdeg/evaluate_mixdeg.py.
+# Method-specific (Restormer's official recipe): AdamW 3e-4, betas 0.9/0.999, weight decay 1e-4, L1,
+# grad-norm clip 0.01, cosine to 1e-6 (official: two cosine cycles + progressive patches over 300k; one cycle
+# over our 100k). Same architecture as our restorer (dim 48, [4,6,6,8], WithBias LayerNorm).
+name: MixDeg_Restormer_100k
+model_type: MixdegSRModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+find_unused_parameters: false
+
+datasets:
+  train:
+    name: mixdeg_train
+    type: ManifestPairedDataset
+    manifest: /MIXDEG_ROOT/manifests/train.jsonl
+    gt_size: 256
+    use_hflip: true
+    use_rot: true
+  val:
+    name: mixdeg_val                  # 30 held-out Flickr2K images x 7 scenarios, centre 512 tile, in-dist
+    type: ManifestPairedDataset
+    manifest: /MIXDEG_ROOT/manifests/val.jsonl
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 8
+  batch_size_per_gpu: 16              # shared protocol: 16 x 256 per update (out of memory: 8 + accumulation_steps 2)
+  dataset_enlarge_ratio: 1
+  pin_memory: true
+  persistent_workers: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: Restormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+
+path:
+  experiments_root: /MIXDEG_EXP/MixDeg_Restormer_100k
+  pretrain_network_g: null
+  resume_state: null
+
+grad_clip: 0.01
+train:
+  amp: bf16
+  compile: true                       # set false if compilation fails
+  accumulation_steps: 1
+  ema_decay: 0.999
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 1.0e-4, betas: [0.9, 0.999]}
+  scheduler: {type: CosineAnnealingRestartLR, periods: [100000], restart_weights: [1], eta_min: 1.0e-6}
+  total_iter: 100000
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+val: {val_freq: 10000, save_img: false}
+logger: {print_freq: 100, save_checkpoint_freq: 25000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29801}

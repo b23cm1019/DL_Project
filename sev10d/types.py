@@ -48,7 +48,9 @@ def all_mixes(types=None):
 
 
 # Per-benchmark Stage 1 / Stream B: each benchmark's analyzer only ever sees that benchmark's degradation types.
-BENCHMARK_TYPES = {"aio3d": ("haze", "rain", "noise"), "aio5d": ("low", "haze", "rain", "noise", "motion")}
+BENCHMARK_TYPES = {"aio3d": ("haze", "rain", "noise"), "aio5d": ("low", "haze", "rain", "noise", "motion"),
+                   # mixed-degradation benchmark (UniRestorer pipeline, options/mixdeg): its 6 types, blur as defocus
+                   "mixdeg": ("low", "haze", "rain", "snow", "noise", "defocus")}
 
 
 def mix_name(mix):

@@ -172,6 +172,55 @@ def manifest_records(path):
     return [json.loads(line) for line in open(remap(path)) if line.strip()]
 
 
+def aio_pair(row):
+    """3D / 5D benchmark protocol (sev10d/aio.py): GT and input centre-cropped to a multiple of 16; denoising rows
+    get their fixed uint8 noise draw after the crop. Returns (lq, gt), HxWx3 float32 in [0, 1]."""
+    from sev10d import aio
+    gt = aio.center_crop_base(read_rgb_tensor(row["gt_path"]).numpy().transpose(1, 2, 0))
+    if aio.is_online(row):
+        return aio.add_noise(gt, aio.sigma_of(row), aio.seed_of(row)), gt
+    return aio.center_crop_base(read_rgb_tensor(row["lq_path"]).numpy().transpose(1, 2, 0)), gt
+
+
+def aio_metrics(output, gt):
+    """PSNR / SSIM as PromptIR / AdaIR compute_psnr_ssim: scikit-image on the clamped, UNROUNDED RGB output,
+    data_range 1, default 7x7 uniform SSIM window. output, gt: [1, 3, H, W] numpy in [0, 1]."""
+    from skimage.metrics import peak_signal_noise_ratio, structural_similarity
+    o, g = output[0].transpose(1, 2, 0), gt[0].transpose(1, 2, 0)
+    return (float(peak_signal_noise_ratio(g, o, data_range=1)),
+            float(structural_similarity(g, o, data_range=1, channel_axis=-1)))
+
+
+def allweather_metrics(output, gt):
+    """All-Weather protocol (TransWeather / WeatherDiff / Histoformer tables), exactly Histoformer's
+    Allweather/compute_psnr.py on its saved predictions: output written as uint8 PNG (img_as_ubyte = rint), both images
+    read with cv2 (BGR) as float32 / 255, its MATLAB-style rgb2ycbcr 'Y' applied to that BGR array (their channel order
+    is kept on purpose), scikit-image PSNR (data_range 1) and SSIM (win_size 11, data_range 1) on the single channel; no
+    border crop. output, gt: [1, 3, H, W] RGB numpy in [0, 1] (gt is already uint8 / 255)."""
+    from skimage.metrics import peak_signal_noise_ratio, structural_similarity
+    coeff = np.array([65.481, 128.553, 24.966]) / 255.0
+
+    def y(rgb):   # uint8 image as their readim gives it (float32 / 255), then rgb2ycbcr(only_y) on the BGR array
+        u8 = np.rint(np.clip(rgb[0].transpose(1, 2, 0), 0, 1) * 255.0).astype(np.uint8)[..., ::-1]
+        bgr = u8.astype(np.float32) / 255.
+        return ((bgr.astype(np.float64) * 255.0 @ coeff + 16.0) / 255.0).astype(np.float32)
+    o, g = y(output), y(gt)
+    return (float(peak_signal_noise_ratio(g, o, data_range=1)),
+            float(structural_similarity(g, o, win_size=11, data_range=1)))
+
+
+def onerestore_metrics(output, gt):
+    """PSNR / SSIM exactly as OneRestore img_file/cal_psnr_ssim.py: the output saved as uint8 (rounded), both images
+    as float64 / 255, scikit-image PSNR (data_range 1) and SSIM (7x7 uniform window, per channel, data_range 1).
+    Channel order (their cv2 BGR vs our RGB) does not change the per-channel mean. output, gt: [1, 3, H, W] in [0, 1]."""
+    from skimage.metrics import peak_signal_noise_ratio, structural_similarity
+    o = np.round(output[0].transpose(1, 2, 0).astype(np.float64) * 255) / 255
+    g = np.round(gt[0].transpose(1, 2, 0).astype(np.float64) * 255) / 255
+    return (float(peak_signal_noise_ratio(g, o, data_range=1.0)),
+            float(structural_similarity(g, o, win_size=min(7, g.shape[0], g.shape[1]), channel_axis=-1,
+                                        data_range=1.0)))
+
+
 def count(module):
     return sum(p.numel() for p in module.parameters()) / 1e6
 
@@ -387,7 +436,21 @@ def main():
     parser.add_argument("--manifest", default=None,
                         help="evaluate the rows of this jsonl {id, setting, lq_path, gt_path} instead of the "
                              "CDD-11 test folders (e.g. the same-scene composite test set)")
+    parser.add_argument("--protocol", default="cdd11", choices=["cdd11", "aio", "allweather"],
+                        help="aio = 3D / 5D benchmark tests (needs --manifest aio/test_*.jsonl): crop to a multiple of "
+                             "16, seeded uint8 noise, scikit-image PSNR / SSIM on the unrounded output, as PromptIR / "
+                             "AdaIR; our usual uint8 PSNR and Gaussian SSIM are kept per image (psnr_uint8, ssim_gauss). "
+                             "allweather = All-Weather tests (needs --manifest allweather/test*.jsonl): whole image, "
+                             "Y-channel PSNR / SSIM of the uint8 output as Histoformer's compute_psnr.py "
+                             "(allweather_metrics); RGB uint8 PSNR and Gaussian SSIM kept per image (psnr_rgb, ssim_rgb)")
+    parser.add_argument("--onerestore_metrics", action="store_true",
+                        help="also compute OneRestore's cal_psnr_ssim.py PSNR / SSIM (uint8 output, scikit-image, 7x7 "
+                             "uniform window): per_image psnr_or / ssim_or, summary 'onerestore'")
     args = parser.parse_args()
+    if args.protocol == "aio" and (not args.manifest or args.shuffle_condition):
+        raise ValueError("--protocol aio needs --manifest and no --shuffle_condition")
+    if args.protocol == "allweather" and (not args.manifest or args.shuffle_condition):
+        raise ValueError("--protocol allweather needs --manifest and no --shuffle_condition")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     run, params = build(args, device)
@@ -407,19 +470,32 @@ def main():
     start = time.time()
     with torch.inference_mode():
         for index, row in enumerate(records):
-            image = read_rgb_tensor(row["lq_path"])[None].to(device)
-            gt_t = read_rgb_tensor(row["gt_path"])[None]
+            if args.protocol == "aio":
+                image, gt_t = (torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))[None] for x in aio_pair(row))
+                image = image.to(device)
+            else:
+                image = read_rgb_tensor(row["lq_path"])[None].to(device)
+                gt_t = read_rgb_tensor(row["gt_path"])[None]
             gt = gt_t.numpy()
             source = image
             for psnr, ssim, per_image in passes:
                 out_t = run(source, row).clamp(0, 1).float()
                 source = out_t
                 output = out_t.cpu().numpy()
-                psnr[row["setting"]].append(calculate_psnr(output, gt, 0))
-                ssim[row["setting"]].append(calculate_ssim(output, gt, 0))
+                ours = calculate_psnr(output, gt, 0), calculate_ssim(output, gt, 0)
+                used = (aio_metrics(output, gt) if args.protocol == "aio"
+                        else allweather_metrics(output, gt) if args.protocol == "allweather" else ours)
+                psnr[row["setting"]].append(used[0])
+                ssim[row["setting"]].append(used[1])
                 # per-image records (same format as scripts/sev10d/evaluate_stage3.py) for paired comparisons
                 per_image.append({"id": row["id"], "group": row["setting"],
                                   "psnr": float(psnr[row["setting"]][-1]), "ssim": float(ssim[row["setting"]][-1])})
+                if args.protocol == "aio":
+                    per_image[-1].update(psnr_uint8=float(ours[0]), ssim_gauss=float(ours[1]))
+                elif args.protocol == "allweather":
+                    per_image[-1].update(psnr_rgb=float(ours[0]), ssim_rgb=float(ours[1]))
+                if args.onerestore_metrics:
+                    per_image[-1].update(zip(("psnr_or", "ssim_or"), onerestore_metrics(output, gt)))
                 if args.error_bands:
                     # on the uint8-rounded output, as PSNR is measured
                     per_image[-1].update(error_bands(torch.round(out_t * 255) / 255, gt_t.to(device)))
@@ -451,7 +527,7 @@ def report(args, tag, number, records, params, psnr, ssim, per_image, seconds_pe
             k: getattr(args, k) for k in ("shuffle_condition", "no_calibrator", "no_gate", "constant_condition",
                                           "no_condition", "type_only",
                                           "temperatures", "num_types", "analysis_config", "map", "map_mode", "colour_head", "scale_matched", "photometric", "photo_mode",
-                                          "tile", "tile_overlap", "tile_blend", "manifest",
+                                          "tile", "tile_overlap", "tile_blend", "manifest", "protocol",
                                           "brightness_bands", "rhead")},
         "avg_psnr": float(np.mean([r["psnr"] for r in table])),
         "avg_ssim": float(np.mean([r["ssim"] for r in table])),
@@ -469,6 +545,12 @@ def report(args, tag, number, records, params, psnr, ssim, per_image, seconds_pe
                               "psnr_gain_if_affine_fixed": float(np.mean(
                                   [10 * np.log10(r["mse"] / max(r["mse_after_affine"], 1e-12)) for r in rows]))}
         summary["error_bands"] = bands
+    if args.onerestore_metrics:
+        # per-setting means, then the unweighted mean of the setting means (as the 11-setting average above)
+        per = {r["setting"]: {k: float(np.mean([p[k] for p in per_image if p["group"] == r["setting"]]))
+                              for k in ("psnr_or", "ssim_or")} for r in table}
+        summary["onerestore"] = {**per, "avg": {k: float(np.mean([v[k] for v in per.values()]))
+                                                for k in ("psnr_or", "ssim_or")}}
     if args.regions:
         # mean of per-image region PSNRs per group (images whose region has < 1,000 pixels are skipped there)
         summary["regions"] = {
@@ -503,6 +585,10 @@ def report(args, tag, number, records, params, psnr, ssim, per_image, seconds_pe
         for g, b in summary["error_bands"].items():
             print(f"{TRIPLES.get(g, g):>15s}  " + " ".join(f"{100 * b[f'share_{k}']:5.1f}%" for k, _, _ in BANDS)
                   + f"  {100 * b['share_affine_fixable']:13.1f}%  {b['psnr_gain_if_affine_fixed']:+10.2f}")
+    if args.onerestore_metrics:
+        print(f"\n{'OneRestore':>15s}  {'PSNR':>6s}  {'SSIM':>6s}")
+        for g, v in summary["onerestore"].items():
+            print(f"{TRIPLES.get(g, g):>15s}  {v['psnr_or']:6.2f}  {v['ssim_or']:.4f}")
     if args.regions:
         print(f"\n{'region PSNR':>22s}  {'A side':>7s} {'B side':>7s} {'edge':>7s}")
         for g, v in summary["regions"].items():
