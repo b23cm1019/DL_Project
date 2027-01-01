@@ -330,6 +330,12 @@ def train_pipeline(root_path):
         logger.info(f"current gt_size is: {prefetcher.ori_loader.dataset.gt_size}")
         logger.info(f"current batch size is: {prefetcher.ori_loader.batch_size}")
 
+    # val.val_at_start (opt-in, fresh runs only): score the initial weights before any update. Used by the Stage 1
+    # cosine tail (its 80k init) and by the validation-only configs (total_iter: 0), which otherwise validate nothing.
+    if opt.get("val") is not None and opt["val"].get("val_at_start") and not classify and current_iter == 0:
+        for val_loader in val_loaders:
+            model.validation(val_loader, current_iter, tb_logger, opt["val"]["save_img"])
+
     accumulation_index = 0
     for epoch in range(start_epoch, total_epochs + 1):
         train_sampler.set_epoch(epoch)

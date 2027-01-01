@@ -4,6 +4,42 @@ from collections import Counter
 from torch.optim.lr_scheduler import _LRScheduler
 
 
+class WarmupStableDecayLR(_LRScheduler):
+    """Warmup-stable-decay: linear warmup over ``warmup`` iters, constant base LR, then a cosine from
+    ``decay_start`` down to ``eta_min`` at ``total``; ``eta_min`` after that.
+
+    The LR is a closed-form function of the iteration, and ``load_state_dict`` restores only the iteration
+    counter, so a resumed run follows the schedule of ITS OWN config: a cooldown branch resumes a stable-phase
+    state with an earlier ``decay_start`` / ``total`` (3D/5D recipe pilot, options/sev10d_aio/PILOT_5D.md).
+    """
+
+    def __init__(self, optimizer, total, decay_start, warmup=0, eta_min=1e-6, last_epoch=-1):
+        if not 0 <= warmup <= decay_start <= total:
+            raise ValueError(f"need 0 <= warmup <= decay_start <= total, got {warmup}, {decay_start}, {total}")
+        self.total, self.decay_start, self.warmup, self.eta_min = total, decay_start, warmup, eta_min
+        super().__init__(optimizer, last_epoch)
+
+    def factor_lr(self, base, it):
+        if it < self.warmup:
+            return base * (it + 1) / self.warmup
+        if it < self.decay_start:
+            return base
+        if it >= self.total:
+            return self.eta_min
+        progress = (it - self.decay_start) / max(1, self.total - self.decay_start)
+        return self.eta_min + 0.5 * (base - self.eta_min) * (1 + math.cos(math.pi * progress))
+
+    def get_lr(self):
+        return [self.factor_lr(group["initial_lr"], self.last_epoch) for group in self.optimizer.param_groups]
+
+    def load_state_dict(self, state_dict):
+        self.last_epoch = state_dict["last_epoch"]
+        self._step_count = state_dict.get("_step_count", self.last_epoch + 1)
+        for group, lr in zip(self.optimizer.param_groups, self.get_lr()):
+            group["lr"] = lr
+        self._last_lr = [group["lr"] for group in self.optimizer.param_groups]
+
+
 class MultiStepRestartLR(_LRScheduler):
     """MultiStep with restarts learning rate scheme.
 

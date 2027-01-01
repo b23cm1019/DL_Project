@@ -9,7 +9,9 @@ Loss:  L = L1(y_hat, y) + fft_weight * L1(|FFT(y_hat)|, |FFT(y)|) + kl_weight * 
        (FFT uses norm="ortho"; default weights 1.0 and 0.01 in the Stage 3b YAML)
 Training protocol matches the DCPT reproduction: AdamW, grad clip 0.01, EMA 0.999.
 """
+import json
 import math
+import os
 from collections import OrderedDict, defaultdict
 
 import numpy as np
@@ -287,6 +289,11 @@ class SeverityFullFinetuneModel(BaseModel):
         was_training = net.training
         net.eval()
         psnr, ssim = defaultdict(list), defaultdict(list)
+        per_image = []                          # val.dump_per_image: paired held-out curves (3D/5D recipe pilot)
+        # Full images come in many sizes: with cudnn.benchmark every new size makes cuDNN build (nvrtc-compile) and
+        # time all conv plans, minutes per size on Blackwell. Heuristic plans for validation; training crops keep it.
+        benchmark = torch.backends.cudnn.benchmark
+        torch.backends.cudnn.benchmark = False
         with torch.inference_mode():
             for data in dataloader:
                 self.feed_data(data)
@@ -295,6 +302,14 @@ class SeverityFullFinetuneModel(BaseModel):
                 for i, setting in enumerate(self.settings):
                     psnr[setting].append(calculate_psnr(output[i:i + 1], gt[i:i + 1], 0))
                     ssim[setting].append(calculate_ssim(output[i:i + 1], gt[i:i + 1], 0))
+                    per_image.append({"id": data["lq_path"][i], "setting": setting,
+                                      "psnr": float(psnr[setting][-1]), "ssim": float(ssim[setting][-1])})
+        torch.backends.cudnn.benchmark = benchmark
+        if self.opt.get("val", {}).get("dump_per_image"):
+            out_dir = os.path.join(self.opt["path"]["experiments_root"], "heldout")
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, f"{int(current_iter):07d}.json"), "w") as handle:
+                json.dump({"iter": int(current_iter), "images": per_image}, handle)
         logger = get_root_logger()
         rows = []
         for setting in sorted(psnr):

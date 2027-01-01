@@ -184,6 +184,62 @@ class StreamMixedBatchSampler(Sampler):
         self.epoch = epoch
 
 
+class TaskCountBatchSampler(Sampler):
+    """3D / 5D benchmarks: every batch holds exactly ``task_per_batch[t]`` crops of task ``t`` (record ``type``:
+    haze / rain / noise / motion / low), uniform over that task's rows; the rows' ``repeat`` no longer sets the
+    task mix. Tasks with count 0 are skipped. Whole global batches are sharded by DDP rank.
+    """
+
+    def __init__(self, dataset, num_replicas, rank, batch_size, task_per_batch):
+        task_per_batch = {t: int(n) for t, n in task_per_batch.items() if int(n) > 0}
+        if batch_size != sum(task_per_batch.values()):
+            raise ValueError(f"batch_size_per_gpu {batch_size} must equal the sum of task_per_batch {task_per_batch}")
+        if not hasattr(dataset, "datasets"):
+            raise TypeError("TaskCountBatchSampler requires ConcatDataset")
+        self.num_replicas, self.rank, self.batch_size = num_replicas, rank, batch_size
+        self.task_per_batch = task_per_batch
+        self.epoch = 0
+        groups = defaultdict(list)
+        offset = 0
+        for child in dataset.datasets:
+            order = getattr(child, "order", range(len(child.records)))
+            seen = set()
+            for position, record_index in enumerate(order):
+                if record_index not in seen:     # one entry per row: `repeat` is ignored
+                    seen.add(record_index)
+                    groups[child.records[record_index]["type"]].append(offset + position)
+            offset += len(child)
+        missing = [t for t in task_per_batch if t not in groups]
+        if missing:
+            raise ValueError(f"tasks {missing} have no rows; manifest has {sorted(groups)}")
+        self.groups = {t: {t: groups[t]} for t in task_per_batch}
+        self.num_rows = sum(len(groups[t]) for t in task_per_batch)
+        self.num_batches = math.ceil(self.num_rows / (batch_size * num_replicas))
+
+    def __iter__(self):
+        rng = random.Random(self.epoch)
+        pools, positions = {}, {}
+        for groups in self.groups.values():
+            for name, values in groups.items():
+                key = (id(groups), name)
+                pools[key] = list(values)
+                rng.shuffle(pools[key])
+                positions[key] = 0
+        for global_batch_index in range(self.num_batches * self.num_replicas):
+            batch = []
+            for task, count in self.task_per_batch.items():
+                batch += FixedMixedSourceBatchSampler._draw(self.groups[task], count, rng, pools, positions)
+            rng.shuffle(batch)
+            if global_batch_index % self.num_replicas == self.rank:
+                yield batch
+
+    def __len__(self):
+        return self.num_batches
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+
 class FixedMixedSourceBatchSampler(Sampler):
     """Yield fixed CDD/synthetic batches for Stage 2 replay.
 

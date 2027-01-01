@@ -206,6 +206,9 @@ class BaseModel:
                 self.schedulers.append(
                     lr_scheduler.MultiStepRestartLR(optimizer, **train_opt["scheduler"])
                 )
+        elif scheduler_type == "WarmupStableDecayLR":
+            for optimizer in self.optimizers:
+                self.schedulers.append(lr_scheduler.WarmupStableDecayLR(optimizer, **train_opt["scheduler"]))
         elif scheduler_type == "CosineAnnealingRestartLR":
             for optimizer in self.optimizers:
                 self.schedulers.append(

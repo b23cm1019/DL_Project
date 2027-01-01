@@ -1,0 +1,128 @@
+# VALIDATION ONLY (2027-01-02): the constant-LR Stage 1 v2 5D weights at 100k, scored on exactly the val sets
+# of ..._v2_cos.yml (no update: total_iter 0; val_at_start scores the weights before the loop).
+# STAGE 1 v2 FOR THE 5D BENCHMARK ONLY (3D / 5D rebuild, 2026-12-30). Text copy of stage1_restormer_enctap_aio.yml
+# (the shared restricted Stage 1) with ONLY:
+#   * train_a -> aio/stage1_streamA_5d.jsonl: the benchmark's own types on its own training pairs (OTS haze, RainTrainL rain, GoPro motion, LOL-v1 low light, online noise on BSD400 + WED),
+#     test-set near-duplicates removed; no JPEG / mosaic / inpainting rows
+#   * train_b / val_b -> the per-benchmark Stream B corpus /scratch/p24cs0203/sev10d_aio_v2/aio5d (low / haze / rain / noise / motion only, rendered
+#     on BSD400 + WED + OTS + GoPro + LOL-v1 with bins calibration/severity_bins_v2_aio.yml: low light = linear-light exposure
+#     field + Poisson-Gaussian noise (LOL-v1-calibrated), motion = non-uniform camera shake (GoPro-calibrated)); no include_datasets filter needed
+#   * name / experiments_root / port
+# Rule: this benchmark's model only ever sees this benchmark's training images and degradation types. num_types stays 10
+# (same head / cache / Stage 3 code); the other types are labelled absent everywhere.
+name: Sev10D_Stage1_Restormer_EncTap_AIO5Dv2_eval100k
+model_type: Sev10DPretrainModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+analysis_tap: encoder      # encoder levels 1/2/3 + latent (cheaper analysis copy)
+
+datasets:
+  train_a:
+    name: sev10d_streamA
+    type: Sev10DDataset
+    stream: A
+    phase: train
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/aio/stage1_streamA_5d.jsonl
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+    return_map: true          # unlabelled maps (-1) so A and B samples collate together
+  train_b:
+    name: sev10d_streamB
+    type: Sev10DDataset
+    stream: B
+    phase: train
+    manifest: /scratch/p24cs0203/sev10d_aio_v2/aio5d/data/manifests/train.jsonl
+    map_manifest: /scratch/p24cs0203/sev10d_aio_v2/aio5d/data/maps/train.jsonl
+    map_edges: /scratch/p24cs0203/sev10d_aio_v2/aio5d/data/maps/map_edges.json
+    gt_size: 128
+    use_hflip: true
+    use_rot: true
+  val_a:
+    name: aio_5d_heldout_real        # held-out TRAINING pairs (aio/heldout_v2.json eval rows), never the test sets
+    type: Sev10DDataset
+    stream: A
+    phase: val
+    manifest: /scratch/p26cs0003/krish/sev10d_v1/aio/heldout_eval_5d.jsonl
+    return_map: true
+  val_b:
+    name: sev10d_streamB_val_v2
+    type: Sev10DDataset
+    stream: B
+    phase: val
+    manifest: /scratch/p24cs0203/sev10d_aio_v2/aio5d/data/manifests/val.jsonl
+    map_manifest: /scratch/p24cs0203/sev10d_aio_v2/aio5d/data/maps/val.jsonl
+    map_edges: /scratch/p24cs0203/sev10d_aio_v2/aio5d/data/maps/map_edges.json
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 12
+  batch_size_per_gpu: 16
+  dataset_enlarge_ratio: 1
+  sampler_type: stream_mixed
+  persistent_workers: true   # workers survive epoch boundaries (no respawn / prefetch refill)
+  stream_per_batch: {A: 8, B: 8}
+  pin_memory: true
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: FeatureTapRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+network_extractor:
+  type: DecoderTapSeverityHead
+  feature_dims: [48, 96, 192, 384]   # encoder levels 1, 2, 3 + latent, fine -> coarse
+  map_level: last                    # the latent level is already H/8
+  # slim head (DCPT-style fusion, 64 channels). DCPT's exact head: width: null, bottleneck_mult: 2.0,
+  # last_stage: true (49M params, 373 GMAC at 512x512 -- it stays in the analysis copy at inference).
+  width: 64
+  bottleneck_mult: 1.0
+  num_res_blocks: 2
+  last_stage: false
+  num_types: 10            # sev10d.types.TYPES order
+  num_bins: 4
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_EncTap_AIO5Dv2_eval100k
+  pretrain_network_g: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_EncTap_AIO5Dv2/models/net_g_100000.pth
+  pretrain_network_extractor: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_EncTap_AIO5Dv2/models/net_extractor_100000.pth
+  strict_load_g: true
+  strict_load_extractor: true
+  resume_state: null
+
+train:
+  fused_layernorm: true      # speed only: one F.layer_norm kernel, same math as Restormer's LayerNorm
+  accumulation_steps: 2
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  optim_extractor: {type: AdamW, lr: 1.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  scheduler: {type: ConstantLR}
+  total_iter: 0               # no update: validation at iter 0 only
+  warmup_iter: -1
+  pixel_opt: {type: L1Loss, loss_weight: 1.0, reduction: mean}
+  identity_loss_weight: 1.0
+  severity_loss_weight: 1.0     # image-level ordinal (Stream B)
+  type_loss_weight: 0.25        # image-level presence (known labels, both streams)
+  dense_loss_weight: 1.0        # per-cell presence + local ordinal (Stream B maps)
+  weak_map_loss_weight: 0.25    # top-k pooled map presence (Stream A)
+  presence_only_types: [8]      # mosaic: no ordinal scale
+val: {val_freq: 10000, save_img: false, val_at_start: true}    # validation at iter 0 only (no update)
+logger: {print_freq: 100, save_checkpoint_freq: 10000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29794}

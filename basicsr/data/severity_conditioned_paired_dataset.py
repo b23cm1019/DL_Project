@@ -17,6 +17,7 @@ from torch.utils import data
 from basicsr.data.severity_dcpt_dataset import _read_rgb, remap
 from basicsr.data.transforms import augment, paired_random_crop
 from basicsr.utils.registry import DATASET_REGISTRY
+from sev10d import aio
 
 
 @DATASET_REGISTRY.register()
@@ -31,12 +32,19 @@ class SeverityConditionedPairedDataset(data.Dataset):
             raise ValueError(f"Empty manifest: {opt['manifest']}")
         if "logits" not in self.records[0]:
             raise ValueError("Manifest lacks cached logits; run cache_severity_full_conditions.py")
+        # 3D / 5D benchmarks (sev10d/aio.py): training visits `repeat` rows that often per epoch; rows without an
+        # lq_path get their noise online. CDD-11 manifests have neither, so index i is record i as before.
+        self.order = [i for i, r in enumerate(self.records)
+                      for _ in range(int(r.get("repeat", 1)) if self.phase == "train" else 1)]
+        self.has_online = any(aio.is_online(r) for r in self.records)
 
     def __len__(self):
-        return len(self.records)
+        return len(self.order)
 
     def __getitem__(self, index):
-        record = self.records[index]
+        if self.has_online:
+            raise ValueError("online-noise rows need SeverityMapConditionedPairedDataset")
+        record = self.records[self.order[index]]
         lq, gt = _read_rgb(record["lq_path"]), _read_rgb(record["gt_path"])
         # Arm P1 (image_stats: true): per-channel mean / std of the FULL degraded image, taken before the crop
         # (flips / rotations do not change them); same as image_colour_stats() of the whole image at test time.
@@ -82,6 +90,8 @@ class SeverityMapConditionedPairedDataset(SeverityConditionedPairedDataset):
         if self.cutmix_scene not in ("same", "cross"):
             raise ValueError(f"cutmix_scene must be 'same' or 'cross', got {self.cutmix_scene!r}")
         if self.cutmix_prob > 0:
+            if self.has_online:
+                raise ValueError("cutmix is not defined for manifests with online noise (3D / 5D benchmarks)")
             if self.gt_size % 8:
                 raise ValueError(f"cutmix needs gt_size divisible by the 8 px map cell, got {self.gt_size}")
             self.by_scene = {}
@@ -153,13 +163,21 @@ class SeverityMapConditionedPairedDataset(SeverityConditionedPairedDataset):
 
     def __getitem__(self, index):
         from basicsr.data.sev10d_dataset import MAP_CELL, augment_chw, random_crop_with_coords, shift_crop
-        record = self.records[index]
-        lq, gt = _read_rgb(record["lq_path"]), _read_rgb(record["gt_path"])
+        record = self.records[self.order[index]]
+        online = aio.is_online(record)
+        gt = _read_rgb(record["gt_path"])
+        if not online:
+            lq = _read_rgb(record["lq_path"])
+        else:                                   # train: noise is drawn after the crop, below; val: the cached draw
+            lq = gt if self.phase == "train" else aio.add_noise(gt, aio.sigma_of(record), aio.seed_of(record))
         cell_map = self._map(record)
         logits = record["logits"]
         self.last_cutmix = None                 # (partner record, y0, x0, bh, bw, top, left) for scripts/sev10d/check_cutmix.py
         if self.phase == "train":
             full_hw = lq.shape[:2]
+            if min(full_hw) < self.gt_size:     # 105 OTS pairs are 242 px high: reflect-pad bottom / right (the map
+                pad = [(0, max(0, self.gt_size - n)) for n in full_hw] + [(0, 0)]      # clamps at its last cell)
+                gt, lq = np.pad(gt, pad, mode="reflect"), np.pad(lq, pad, mode="reflect")
             gt, lq, top, left = random_crop_with_coords(gt, lq, self.gt_size)
             cells = self.gt_size // MAP_CELL
             cell_map = shift_crop(cell_map, top / MAP_CELL, left / MAP_CELL, cells, cells)
@@ -168,6 +186,8 @@ class SeverityMapConditionedPairedDataset(SeverityConditionedPairedDataset):
             (gt, lq), status = augment([gt, lq], self.opt.get("use_hflip", True), self.opt.get("use_rot", True),
                                        return_status=True)
             cell_map = augment_chw(cell_map, status)
+            if online:
+                lq = aio.add_noise(gt, aio.sigma_of(record))
         t, k = record["map_shape"][:2]
         return {
             "lq": torch.from_numpy(np.ascontiguousarray(lq.transpose(2, 0, 1))).float(),
@@ -175,5 +195,5 @@ class SeverityMapConditionedPairedDataset(SeverityConditionedPairedDataset):
             "logits": torch.as_tensor(np.asarray(logits, np.float32)),
             "map_logits": torch.from_numpy(np.ascontiguousarray(cell_map)).view(t, k, *cell_map.shape[-2:]),
             "setting": record["setting"],
-            "lq_path": record["lq_path"],
+            "lq_path": record["lq_path"] or record["id"],
         }

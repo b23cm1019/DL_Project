@@ -1,0 +1,100 @@
+# REBUILD 5D STAGE 3 (v2, WITH residual rescaling; 2027-01-02). Pilot recipe
+# (stage3_5d_restormer_f_pilot.yml, Arm F network / losses / EMA / crop 256 x 16) at the first run's length, with ONLY:
+#   * analyzer: the chosen Stage 1 v2 (no Stage 2): init net_g and the cache /scratch/p24cs0203/sev10d_aio_v2/stage3_aio5d_v2_logits
+#   * train train_dev.jsonl: held-out images removed; + the rescaled rain / haze copies (aug rows)
+#   * task_counts {haze: 7, noise: 3, rain: 2, motion: 3, low: 1} = 43.8 / 18.8 / 12.5 / 18.8 / 6.3 % of every batch (pilot haze 6 / noise 3 / rain 1 / motion 5 / low 1)
+#   * 381k updates as v1 (30.67 dB at 381k; = AdaIR 150 epochs in 16 x 256^2 crops); WSD: 2k warmup, 3e-4
+#     constant to 305k (80 %), cosine to 1e-6 at 381k
+#   * held-out validation every 10k (per-image dump), checkpoints every 10k; the reported model is the FINAL one
+name: SevAIO5Dv2_Restormer_F_381k_rs
+model_type: SeverityFullFinetuneModel
+scale: 1
+num_gpu: 1
+manual_seed: 0
+classify: false
+find_unused_parameters: false
+
+datasets:
+  train:
+    name: aio_5d_train
+    type: SeverityMapConditionedPairedDataset
+    manifest: /scratch/p24cs0203/sev10d_aio_v2/stage3_aio5d_v2_logits/manifests/train_dev.jsonl
+    gt_size: 256                       # was 128 (S1); map window = 32 x 32 cells of the cached full map
+    use_hflip: true
+    use_rot: true
+  val:
+    name: aio_5d_heldout
+    type: SeverityMapConditionedPairedDataset
+    manifest: /scratch/p24cs0203/sev10d_aio_v2/stage3_aio5d_v2_logits/manifests/heldout.jsonl
+
+dataloader:
+  phase: train
+  use_shuffle: true
+  num_worker_per_gpu: 8
+  batch_size_per_gpu: 16               # 96 GB Blackwell; 80 GB A100: 8 with accumulation_steps 2 (exact equivalent)
+  dataset_enlarge_ratio: 1
+  pin_memory: true
+  persistent_workers: true
+  sampler_type: task_counts
+  task_per_batch: {haze: 7, noise: 3, rain: 2, motion: 3, low: 1}   # sum = batch_size_per_gpu
+dataloader_val:
+  phase: val
+  use_shuffle: false
+  num_worker_per_gpu: 4
+  batch_size_per_gpu: 1
+  pin_memory: true
+
+network_g:
+  type: SeverityConditionedMapRestormer
+  inp_channels: 3
+  out_channels: 3
+  dim: 48
+  num_blocks: [4, 6, 6, 8]
+  num_refinement_blocks: 4
+  heads: [1, 2, 4, 8]
+  ffn_expansion_factor: 2.66
+  bias: false
+  LayerNorm_type: WithBias
+  dual_pixel_task: false
+  scale: 1
+  window_size: 8
+  num_types: 10
+  num_bins: 4
+  adapter_dim: 128
+  condition_mode: full
+  use_gate: true
+  use_calibrator: true
+
+path:
+  experiments_root: /scratch/p26cs0003/krish/sevdcpt/experiments/SevAIO5Dv2_Restormer_F_381k_rs
+  # the chosen Stage 1 analyzer (FeatureTapRestormer, no Stage 2): identical parameter names; the condition
+  # modules start as identity.
+  pretrain_network_g: /scratch/p26cs0003/krish/experiments/Sev10D_Stage1_Restormer_EncTap_AIO5Dv2_final/models/net_g_latest.pth
+  param_key_g: params
+  strict_load_g: false
+  resume_state: null
+
+grad_clip: 0.01
+train:
+  accumulation_steps: 1
+  amp: bf16
+  fused_layernorm: true
+  compile: true             # set false if compilation fails; the rest still applies
+  ema_decay: 0.999
+  encoder_prefixes: [patch_embed, encoder_level1, down1_2, encoder_level2, down2_3, encoder_level3, down3_4, latent]
+  optim_g: {type: AdamW, lr: 3.0e-4, weight_decay: 0, betas: [0.9, 0.999]}
+  condition_lr_mult: 1.0
+  encoder_lr_mult: 1.0
+  scheduler: {type: WarmupStableDecayLR, total: 381000, decay_start: 305000, warmup: 2000, eta_min: 1.0e-6}
+  total_iter: 381000
+  warmup_iter: -1
+  fft_loss_weight: 0.5               # V2 only; see header
+  fft_local_weight: 1.0              # arm F: gradient 0.38x L1 (measured, README "Arm F")
+  fft_local_patch: 32
+  fft_local_cutoff: 0.125            # cycles / px: periods < 8 px
+  kl_loss_weight: 0.01
+  condition_dropout: 0.0
+  condition_dropout_warmup: 0
+val: {val_freq: 10000, save_img: false, dump_per_image: true}
+logger: {print_freq: 100, save_checkpoint_freq: 10000, use_tb_logger: true, wandb: {project: null}}
+dist_params: {backend: nccl, port: 29822}

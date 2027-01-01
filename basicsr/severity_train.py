@@ -16,6 +16,7 @@ from basicsr.data.data_sampler import (
     EnlargedSampler,
     FixedMixedSourceBatchSampler,
     StreamMixedBatchSampler,
+    TaskCountBatchSampler,
 )
 
 
@@ -63,6 +64,16 @@ def create_train_val_dataloader(opt, logger):
             opt["rank"],
             dataloader_opt["batch_size_per_gpu"],
             dataloader_opt["stream_per_batch"],
+        )
+        batch_sampler = train_sampler
+    elif sampler_type == "task_counts":
+        # 3D / 5D: fixed per-task crop counts in every batch, e.g. {haze: 6, noise: 3, rain: 1, motion: 5, low: 1}
+        train_sampler = TaskCountBatchSampler(
+            train_set,
+            opt["world_size"],
+            opt["rank"],
+            dataloader_opt["batch_size_per_gpu"],
+            dataloader_opt["task_per_batch"],
         )
         batch_sampler = train_sampler
     else:

@@ -169,6 +169,10 @@ class _Sev10DAnalysis(_SeverityDCPTBase):
         self.net_extractor.eval()
         c = dict.fromkeys(["sev_ok", "sev_n", "sev_err", "tp", "fp", "fn", "exact", "n",
                            "m_tp", "m_fp", "m_fn", "m_ok", "m_n"], 0.0)
+        # Full images of many sizes (held-out real pairs: OTS, GoPro 1280x720, LOL, ...): with cudnn.benchmark each new
+        # size makes cuDNN compile and time every conv plan (minutes per size). Heuristic plans during validation.
+        benchmark = torch.backends.cudnn.benchmark
+        torch.backends.cudnn.benchmark = False
         with torch.inference_mode():
             for data in dataloader:
                 self.feed_data(data)
@@ -197,6 +201,8 @@ class _Sev10DAnalysis(_SeverityDCPTBase):
                     c["m_ok"] += (bin_pred[binned] == tgt[binned]).sum().item()
                     c["m_n"] += binned.sum().item()
 
+        torch.backends.cudnn.benchmark = benchmark
+
         def f1(tp, fp, fn):
             precision, recall = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
             return 2 * precision * recall / max(precision + recall, 1e-12)
@@ -208,10 +214,12 @@ class _Sev10DAnalysis(_SeverityDCPTBase):
         if c["m_n"]:
             metrics.update(map_presence_f1=f1(c["m_tp"], c["m_fp"], c["m_fn"]),
                            map_local_bin_accuracy=c["m_ok"] / max(c["m_n"], 1))
-        get_root_logger().info("Sev10D validation: " + ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
+        name = (getattr(dataloader.dataset, "opt", None) or {}).get("name", "val")   # several val_* sets per run
+        get_root_logger().info(f"Sev10D validation [{name}] @ {current_iter}: "
+                               + ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
         if tb_logger:
             for k, v in metrics.items():
-                tb_logger.add_scalar(f"metrics/{k}", v, current_iter)
+                tb_logger.add_scalar(f"metrics/{name}/{k}", v, current_iter)
         self.net_g.train()
         self.net_extractor.train()
 
