@@ -188,16 +188,27 @@ class TaskCountBatchSampler(Sampler):
     """3D / 5D benchmarks: every batch holds exactly ``task_per_batch[t]`` crops of task ``t`` (record ``type``:
     haze / rain / noise / motion / low), uniform over that task's rows; the rows' ``repeat`` no longer sets the
     task mix. Tasks with count 0 are skipped. Whole global batches are sharded by DDP rank.
+
+    ``task_per_batch`` may also be a LIST of such dicts, used in turn for consecutive batches of a rank: with
+    gradient accumulation over len(list) micro-batches, every optimizer update then sees the summed counts, e.g.
+    [{haze: 4, noise: 3, rain: 1}, {haze: 3, noise: 4, rain: 1}] with batch 8 x accumulation 2 = {7, 7, 2} per update,
+    exactly the batch-16 mix (80 GB GPUs). The batches per epoch are rounded up to a multiple of len(list), so each
+    epoch starts on the first dict and updates never straddle the pattern. A plain dict draws exactly as before.
     """
 
     def __init__(self, dataset, num_replicas, rank, batch_size, task_per_batch):
-        task_per_batch = {t: int(n) for t, n in task_per_batch.items() if int(n) > 0}
-        if batch_size != sum(task_per_batch.values()):
-            raise ValueError(f"batch_size_per_gpu {batch_size} must equal the sum of task_per_batch {task_per_batch}")
+        cycle = task_per_batch if isinstance(task_per_batch, (list, tuple)) else [task_per_batch]
+        if not cycle:
+            raise ValueError("task_per_batch list is empty")
+        self.cycle = [{t: int(n) for t, n in counts.items() if int(n) > 0} for counts in cycle]
+        for counts in self.cycle:
+            if batch_size != sum(counts.values()):
+                raise ValueError(f"batch_size_per_gpu {batch_size} must equal the sum of task_per_batch {counts}")
         if not hasattr(dataset, "datasets"):
             raise TypeError("TaskCountBatchSampler requires ConcatDataset")
         self.num_replicas, self.rank, self.batch_size = num_replicas, rank, batch_size
-        self.task_per_batch = task_per_batch
+        self.task_per_batch = self.cycle[0]
+        tasks = list(dict.fromkeys(t for counts in self.cycle for t in counts))
         self.epoch = 0
         groups = defaultdict(list)
         offset = 0
@@ -209,12 +220,13 @@ class TaskCountBatchSampler(Sampler):
                     seen.add(record_index)
                     groups[child.records[record_index]["type"]].append(offset + position)
             offset += len(child)
-        missing = [t for t in task_per_batch if t not in groups]
+        missing = [t for t in tasks if t not in groups]
         if missing:
             raise ValueError(f"tasks {missing} have no rows; manifest has {sorted(groups)}")
-        self.groups = {t: {t: groups[t]} for t in task_per_batch}
-        self.num_rows = sum(len(groups[t]) for t in task_per_batch)
+        self.groups = {t: {t: groups[t]} for t in tasks}
+        self.num_rows = sum(len(groups[t]) for t in tasks)
         self.num_batches = math.ceil(self.num_rows / (batch_size * num_replicas))
+        self.num_batches = math.ceil(self.num_batches / len(self.cycle)) * len(self.cycle)
 
     def __iter__(self):
         rng = random.Random(self.epoch)
@@ -226,8 +238,9 @@ class TaskCountBatchSampler(Sampler):
                 rng.shuffle(pools[key])
                 positions[key] = 0
         for global_batch_index in range(self.num_batches * self.num_replicas):
+            counts = self.cycle[(global_batch_index // self.num_replicas) % len(self.cycle)]
             batch = []
-            for task, count in self.task_per_batch.items():
+            for task, count in counts.items():
                 batch += FixedMixedSourceBatchSampler._draw(self.groups[task], count, rng, pools, positions)
             rng.shuffle(batch)
             if global_batch_index % self.num_replicas == self.rank:

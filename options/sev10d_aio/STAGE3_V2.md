@@ -130,8 +130,11 @@ check_inputs $C3
 CONFIG=$C3 SEV10D_PORT=<port> SMOKE_ITERS=200 bash slurm/sev10d/train.sh     # then delete the *_smoke folder
 CONFIG=$C3 SEV10D_PORT=<port> AUTO_RESUME=1 nohup bash slurm/sev10d/train.sh > $K/sev10d_aio_v2/$(basename $C3 .yml).log 2>&1 &
 ```
-Needs a 96 GB card (16 crops of 256² in one micro-batch, as the pilot). Halving the batch with accumulation is not
-possible with odd task counts (5D low 1).
+Needs a 96 GB card (16 crops of 256² in one micro-batch, as the pilot). On an 80 GB card use the `_80g.yml` twin of
+the same config (`C3=${C3%.yml}_80g.yml`): 2 micro-batches of 8 with gradient accumulation, `task_per_batch` alternating
+between two dicts so every update holds exactly the same task counts (3D 4/3/1 + 3/4/1 = 7/7/2; 5D 4/2/1/1/0 +
+3/1/1/2/1 = 7/3/2/3/1). Same name / experiments_root / port as the 96 GB config, so 1h is unchanged; run only ONE of
+the two per arm, and smoke it (200 its) on the 80 GB card first.
 GPU priority if fewer than four are free: 5D `_rs` → 3D `_rs` → 5D `_orig` → 3D `_orig`.
 
 ### 1h. Test (the FINAL checkpoint only, full test sets)
